@@ -21,15 +21,27 @@ properties:
   compatible:
     items:
       - enum:
+          - apple,t8132-acc-energy
           - apple,t8142-acc-energy
       - const: apple,acc-energy
 
   reg:
     minItems: 1
-    maxItems: 32
+    maxItems: 48
     description:
       16-byte register windows, each containing a pair of 64-bit hardware
       energy accumulators (core/cluster logic at +0x0, SRAM at +0x8).
+
+  apple,energy-cluster-map:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: Cluster index (0..7).
+        - description: Flags (bit 0 = CPM/cluster rail, bit 1 = P-cluster).
+    description:
+      Optional per-reg-window cluster and role mapping for arbitrary SoC core
+      and cluster topologies. When omitted on 12-window blocks, defaults to the
+      6E+ECPM + 4P+PCPM layout.
 
   apple,picojoules-per-tick:
     $ref: /schemas/types.yaml#/definitions/uint32
