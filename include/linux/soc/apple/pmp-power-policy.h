@@ -1456,16 +1456,20 @@ static inline void apple_pmp_clpc_pi_step(struct apple_pmp_power_policy *s,
 	rec_p = s->rec_p_cores ? s->rec_p_cores : max_p;
 	if (rec_p > max_p)
 		rec_p = max_p;
-	n_down = cpu_lim_mw < pcore_mw + 500 ? 1U :
-		 (unsigned int)apple_pmp_clamp_i((cpu_lim_mw - 500) / pcore_mw + 1,
-						 1, (int)max_p);
-	n_up = cpu_lim_mw < pcore_mw + 1000 ? 1U :
-	       (unsigned int)apple_pmp_clamp_i((cpu_lim_mw - 1000) / pcore_mw + 1,
-					       1, (int)max_p);
-	if (n_down < rec_p)
-		rec_p = n_down;
-	else if (n_up > rec_p)
-		rec_p = n_up;
+	if (s->pkg_effort >= 950000 && s->cpu_effort >= 950000) {
+		rec_p = max_p;
+	} else {
+		n_down = cpu_lim_mw < pcore_mw + 500 ? 1U :
+			 (unsigned int)apple_pmp_clamp_i((cpu_lim_mw - 500) / pcore_mw + 1,
+							 1, (int)max_p);
+		n_up = cpu_lim_mw < pcore_mw + 1000 ? 1U :
+		       (unsigned int)apple_pmp_clamp_i((cpu_lim_mw - 1000) / pcore_mw + 1,
+						       1, (int)max_p);
+		if (n_down < rec_p)
+			rec_p = n_down;
+		else if (n_up > rec_p)
+			rec_p = n_up;
+	}
 	s->rec_p_cores = rec_p;
 }
 
