@@ -1338,6 +1338,205 @@ static void apple_pmp_test_smc_thermal_pressure_policy(struct kunit *test)
 	KUNIT_EXPECT_LT(test, state.level[0] + state.level[1] + state.level[2], 24U);
 }
 
+static void apple_pmp_test_smc_layer3_budget(struct kunit *test)
+{
+	struct apple_pmp_power_policy state;
+	struct apple_pmp_smc_thermal th = {
+		.skin_valid = true,
+		.skin_mc = 35000,
+		.skin_low_mc = 41000,
+		.skin_high_mc = 42000,
+		.smc_budget_valid = true,
+		.smc_budget_mw = 100000,
+	};
+	const unsigned int heavy[3] = {15000, 1000, 8000};
+	unsigned int val = 0;
+	u64 now = 0;
+	int i;
+
+	KUNIT_EXPECT_TRUE(test, apple_pmp_float_milli_decode(0x42c80000, 200000, &val));
+	KUNIT_EXPECT_EQ(test, val, 100000U);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_float_milli_decode(0x42280000, 120000, &val));
+	KUNIT_EXPECT_EQ(test, val, 42000U);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_float_milli_decode(0xbf800000, 200000, &val));
+
+	/* Cool skin (< 38 C) allows full 28 W envelope even with hot die (95 C). */
+	apple_pmp_power_init(&state);
+	apple_pmp_power_set_active(&state, 7);
+	for (i = 0; i < 60; i++)
+		apple_pmp_power_sample_smc(&state, now += 500000000ULL, heavy, 95000, 0, &th);
+	KUNIT_EXPECT_TRUE(test, state.smc_active);
+	KUNIT_EXPECT_EQ(test, state.allowed_mw, APPLE_PMP_J713_PEAK_MW);
+	KUNIT_EXPECT_EQ(test, state.level[0], 0U);
+	KUNIT_EXPECT_EQ(test, state.level[2], 0U);
+
+	/* Warm skin (39.5 C, halfway through 38..41 C ramp) tapers midway between 28 W and 10 W
+	 * and throttles CPU before GPU (weight 1 vs 4).
+	 */
+	th.skin_mc = 39500;
+	for (i = 0; i < 32; i++)
+		apple_pmp_power_sample_smc(&state, now += 500000000ULL, heavy, 95000, 0, &th);
+	KUNIT_EXPECT_GT(test, state.allowed_mw, 17000);
+	KUNIT_EXPECT_LT(test, state.allowed_mw, 21000);
+	KUNIT_EXPECT_GT(test, state.level[0], state.level[2]);
+
+	/* Hot skin (> 42 C) ratchets sustainable_mw down below 10 W. */
+	th.skin_mc = 43000;
+	for (i = 0; i < 60; i++)
+		apple_pmp_power_sample_smc(&state, now += 500000000ULL, heavy, 95000, 0, &th);
+	KUNIT_EXPECT_LT(test, state.sustainable_mw, APPLE_PMP_J713_SUSTAINABLE_MW);
+	KUNIT_EXPECT_LE(test, state.allowed_mw, state.sustainable_mw);
+
+	/* Cooling back down at idle recovers sustainable_mw to J713 10 W baseline. */
+	th.skin_mc = 35000;
+	for (i = 0; i < 80; i++) {
+		const unsigned int idle[3] = {500, 200, 0};
+
+		apple_pmp_power_sample_smc(&state, now += 500000000ULL, idle, 45000, 0, &th);
+	}
+	KUNIT_EXPECT_EQ(test, state.sustainable_mw, APPLE_PMP_J713_SUSTAINABLE_MW);
+	KUNIT_EXPECT_EQ(test, state.allowed_mw, APPLE_PMP_J713_PEAK_MW);
+
+	/* Native SMC-TO-PPM mode follows ptd_budget_mw directly (ignoring msPm
+	 * score, AP-side skin ratchet, and synthetic mTPL wattage overrides),
+	 * with a 48 C fail-closed emergency skin seatbelt.
+	 */
+	th.skin_mc = 43000;
+	th.ptd_budget_valid = true;
+	th.ptd_budget_mw = 65000;
+	th.smc_budget_mw = 70000; /* msPm score (~70) must not clamp Watts */
+	apple_pmp_power_sample_smc(&state, now += 500000000ULL, heavy, 90000, 0, &th);
+	KUNIT_EXPECT_EQ(test, state.allowed_mw, 65000);
+
+	/* mTPL=2/3 must not override live SMC-TO-PPM 0x0c01 wattage */
+	th.ptd_budget_mw = 11859;
+	th.tpl = 2;
+	apple_pmp_power_sample_smc(&state, now += 500000000ULL, heavy, 90000, 0, &th);
+	KUNIT_EXPECT_EQ(test, state.allowed_mw, 11859);
+	KUNIT_EXPECT_EQ(test, state.tpl, 2);
+
+	th.ptd_budget_mw = 65000;
+	th.tpl = 0;
+	th.skin_mc = 50000;
+	for (i = 0; i < 40; i++)
+		apple_pmp_power_sample_smc(&state, now += 500000000ULL, heavy, 90000, 0, &th);
+	KUNIT_EXPECT_EQ(test, state.allowed_mw, APPLE_PMP_J713_SUSTAINABLE_MW);
+
+	/* Rail telemetry fault still fails closed immediately. */
+	apple_pmp_power_sample_smc(&state, now += 500000000ULL, heavy, 50000, -EIO, &th);
+	KUNIT_EXPECT_TRUE(test, state.fault);
+	KUNIT_EXPECT_EQ(test, state.level[0], 8U);
+	KUNIT_EXPECT_EQ(test, state.level[1], 8U);
+	KUNIT_EXPECT_EQ(test, state.level[2], 8U);
+}
+
+/*
+ * Cross-SoC profile test 1: M4 Max (4E+12P, 2 P-clusters, 6S battery, 140 W max).
+ * Verifies 12-P-core consolidation scaling, 6S (18.6 V) voltage-droop model,
+ * weakest-cell imbalance protection on 6S packs, and SPL scaling.
+ */
+static void apple_pmp_test_profile_m4_max_6s(struct kunit *test)
+{
+	struct apple_pmp_policy_cfg cfg = apple_pmp_policy_cfg_default();
+	struct apple_pmp_power_policy state;
+	struct apple_pmp_smc_thermal th = {
+		.skin_valid = true,
+		.skin_mc = 36000,
+		.ptd_budget_valid = true,
+		.ptd_budget_mw = 80000,
+	};
+	const unsigned int heavy[3] = {45000, 4000, 30000};
+	unsigned long long now = 1000000000ULL;
+	unsigned int i;
+
+	cfg.sustainable_mw = 60000;
+	cfg.peak_mw = 95000;
+	cfg.max_pkg_mw = 140000;
+	cfg.max_allowed_mw = 140000;
+	cfg.cpu_max_mw = 70000;
+	cfg.gpu_max_mw = 75000;
+	cfg.nr_pcores = 12;
+	cfg.battery_cells = 6;
+	cfg.dcs_max_state = 5;
+	cfg.soc_max_state = 3;
+	apple_pmp_power_init_cfg(&state, &cfg);
+
+	KUNIT_EXPECT_EQ(test, state.rec_p_cores, 12U);
+	KUNIT_EXPECT_EQ(test, state.batt_vcut_mv, 18600U);
+
+	/* Warmup 3 samples under 80 W budget: stays at full 12 P-cores */
+	for (i = 0; i < 4; i++)
+		apple_pmp_power_sample_smc(&state, now += 200000000ULL, heavy, 75000, 0, &th);
+	KUNIT_EXPECT_FALSE(test, state.fault);
+	KUNIT_EXPECT_EQ(test, state.allowed_mw, 80000);
+	KUNIT_EXPECT_EQ(test, state.rec_p_cores, 12U);
+
+	/* 6S battery warm full (24.6 V, 50 W draw) stays high; weakest cell dip clamps */
+	apple_pmp_battery_update(&state, now += 12000000ULL, false, 24600, 50000,
+				 85, 250, 420, 4100, 18000, NULL);
+	KUNIT_EXPECT_GT(test, state.batt_limit_mw, 60000U);
+	apple_pmp_battery_update(&state, now += 12000000ULL, false, 24000, 50000,
+				 85, 250, 420, 3150, 18000, NULL);
+	KUNIT_EXPECT_LT(test, state.batt_limit_mw, 25000U);
+
+	/* 6S Abbey CWtb sub-ms dip at 18.8 V tightens 10 ms droop budget */
+	apple_pmp_battery_apply_wc(&state, 18800, -4000, -4500);
+	KUNIT_EXPECT_LT(test, state.batt_droop_mw, 25000U);
+}
+
+/*
+ * Cross-SoC profile test 2: Mac Studio / Ultra desktop (2E+20P, 0S no battery,
+ * M5-class 7 DCS / 4 SOC states). Verifies zero battery droop/charger inhibit,
+ * 20-P-core consolidation, and 7-state DCS / 4-state SOC scaling.
+ */
+static void apple_pmp_test_profile_studio_desktop(struct kunit *test)
+{
+	struct apple_pmp_policy_cfg cfg = apple_pmp_policy_cfg_default();
+	struct apple_pmp_power_policy state;
+	struct apple_pmp_smc_thermal th = {
+		.skin_valid = true,
+		.skin_mc = 35000,
+		.ptd_budget_valid = true,
+		.ptd_budget_mw = 120000,
+	};
+	const unsigned int heavy[3] = {50000, 3000, 60000};
+	unsigned long long now = 1000000000ULL;
+	unsigned int i;
+
+	cfg.sustainable_mw = 120000;
+	cfg.peak_mw = 180000;
+	cfg.max_pkg_mw = 200000;
+	cfg.max_allowed_mw = 200000;
+	cfg.cpu_max_mw = 100000;
+	cfg.gpu_max_mw = 120000;
+	cfg.nr_pcores = 20;
+	cfg.battery_cells = 0;
+	cfg.dcs_max_state = 7;
+	cfg.soc_max_state = 4;
+	cfg.fab_mem_sep_max = 3;
+	cfg.has_fan = true;
+	apple_pmp_power_init_cfg(&state, &cfg);
+
+	KUNIT_EXPECT_EQ(test, state.rec_p_cores, 20U);
+	KUNIT_EXPECT_EQ(test, state.dcs_cap_state, 7U);
+	KUNIT_EXPECT_EQ(test, state.soc_cap_state, 4U);
+
+	/* 0S desktop ignores battery droop calls and never inhibits charger */
+	apple_pmp_battery_update(&state, now, false, 0, 100000, 0, 250, 0, 0, 0, NULL);
+	KUNIT_EXPECT_TRUE(test, state.on_ac);
+	KUNIT_EXPECT_EQ(test, state.batt_limit_mw, 200000U);
+	apple_pmp_thermal_mitigator_step(&state, true, 45000, 2, 50);
+	KUNIT_EXPECT_FALSE(test, state.thermal_chg_throttled);
+
+	/* Warmup 3 samples under 120 W budget -> stays at 20 P-cores, DCS 7 / SOC 4 */
+	for (i = 0; i < 4; i++)
+		apple_pmp_power_sample_smc(&state, now += 200000000ULL, heavy, 70000, 0, &th);
+	KUNIT_EXPECT_EQ(test, state.rec_p_cores, 20U);
+	apple_pmp_mem_fabric_step(&state, 12, 113000, 4000, 2000, 0);
+	KUNIT_EXPECT_EQ(test, state.dcs_cap_state, 7U);
+	KUNIT_EXPECT_EQ(test, state.soc_cap_state, 4U);
+}
+
 static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_fault_recovery),
 	KUNIT_CASE(apple_pmp_test_poll_cadence),
@@ -1366,6 +1565,9 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_power_resume),
 	KUNIT_CASE(apple_pmp_test_fanless_cooling_limits),
 	KUNIT_CASE(apple_pmp_test_smc_thermal_pressure_policy),
+	KUNIT_CASE(apple_pmp_test_smc_layer3_budget),
+	KUNIT_CASE(apple_pmp_test_profile_m4_max_6s),
+	KUNIT_CASE(apple_pmp_test_profile_studio_desktop),
 	{},
 };
 
