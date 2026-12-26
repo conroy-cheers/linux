@@ -13,6 +13,7 @@
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
+#include <linux/ktime.h>
 #include <linux/limits.h>
 #include <linux/math64.h>
 #include <linux/minmax.h>
@@ -25,6 +26,7 @@
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
 #include <linux/seq_buf.h>
+#include <linux/soc/apple/macsmc-battery.h>
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
 #include <linux/umh.h>
@@ -135,6 +137,50 @@ struct macsmc_power {
 
 	u8 num_cells;
 	int nominal_voltage_mv;
+	bool has_b0nc;
+	bool has_cell_volt;
+	bool has_cell_minmax;
+	bool has_cell_r;
+	bool has_br0w;
+	bool has_ra_table;
+	bool has_cell_qmax;
+	bool has_cell_dod;
+	bool has_chem_id;
+	bool has_bimx;
+	bool has_cell_temps;
+	bool has_lifetime;
+	bool has_tb0t;
+	bool has_chis;
+	bool has_bitv;
+	bool has_upoc;
+	bool has_upof;
+	bool has_upor;
+	bool has_upos;
+	bool has_upot;
+	bool has_btra;
+	bool has_btrs;
+	bool has_btrt;
+	bool has_b0ps;
+	bool has_b0ss;
+	bool has_b0s1;
+	bool has_b0sr;
+	bool has_chps;
+	bool has_bltp;
+	bool has_bdbi;
+	bool has_bdfu;
+	bool has_ac_info;
+	bool has_acid;
+	bool has_aclc;
+	bool has_accf;
+	bool has_acdl;
+	bool thermal_charge_throttled;
+	u64 ra_cache_ns;
+	bool ra_cache_valid;
+	unsigned int ra_cache_mohm[MACSMC_BATT_RA_POINTS];
+	unsigned int vcut_mv_cache;
+	u32 chem_id_cache;
+	u16 upo_count_cache;
+	u8 upo_flags_cache;
 
 	struct notifier_block nb;
 	struct work_struct critical_work;
@@ -450,14 +496,14 @@ static unsigned int macsmc_battery_charge_behaviours(struct macsmc_power *power)
 	return behaviours;
 }
 
-static int macsmc_battery_get_charge_behaviour(struct macsmc_power *power)
+static int macsmc_battery_get_charge_behaviour_locked(struct macsmc_power *power)
 {
 	int ret;
 	u8 val8;
 	u8 chte_buf[4];
 	u16 vu16;
 
-	guard(mutex)(&power->charge_lock);
+	lockdep_assert_held(&power->charge_lock);
 
 	if (power->has_chie) {
 		ret = apple_smc_read_u8(power->smc, SMC_KEY(CHIE), &val8);
@@ -515,6 +561,12 @@ static int macsmc_battery_get_charge_behaviour(struct macsmc_power *power)
 	}
 
 	return POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+}
+
+static int macsmc_battery_get_charge_behaviour(struct macsmc_power *power)
+{
+	guard(mutex)(&power->charge_lock);
+	return macsmc_battery_get_charge_behaviour_locked(power);
 }
 
 /*
@@ -1030,6 +1082,7 @@ static int macsmc_battery_set_charge_property(struct macsmc_power *power,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		power->thermal_charge_throttled = false;
 		return macsmc_battery_set_charge_behaviour(power, val->intval);
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		if (val->intval < 0 || val->intval > 100)
@@ -1122,6 +1175,77 @@ static int macsmc_battery_read_nominal(struct macsmc_power *power, u32 *uah)
 	return 0;
 }
 
+static const smc_key macsmc_cell_v_keys[MACSMC_BATT_MAX_CELLS] = {
+	SMC_KEY(BC1V), SMC_KEY(BC2V), SMC_KEY(BC3V),
+	SMC_KEY(BC4V), SMC_KEY(BC5V), SMC_KEY(BC6V),
+};
+
+static const smc_key macsmc_cell_r_keys[MACSMC_BATT_MAX_CELLS] = {
+	SMC_KEY(BR1W), SMC_KEY(BR2W), SMC_KEY(BR3W),
+	SMC_KEY(BR4W), SMC_KEY(BR5W), SMC_KEY(BR6W),
+};
+
+static const smc_key macsmc_cell_qmax_keys[MACSMC_BATT_MAX_CELLS] = {
+	SMC_KEY(BQX1), SMC_KEY(BQX2), SMC_KEY(BQX3),
+	SMC_KEY(BQX4), SMC_KEY(BQX5), SMC_KEY(BQX6),
+};
+
+static const smc_key macsmc_cell_dod_keys[MACSMC_BATT_MAX_CELLS] = {
+	SMC_KEY(BQD1), SMC_KEY(BQD2), SMC_KEY(BQD3),
+	SMC_KEY(BQD4), SMC_KEY(BQD5), SMC_KEY(BQD6),
+};
+
+static const smc_key macsmc_ra_keys[MACSMC_BATT_RA_POINTS] = {
+	SMC_KEY(BR00), SMC_KEY(BR01), SMC_KEY(BR02), SMC_KEY(BR03), SMC_KEY(BR04),
+	SMC_KEY(BR05), SMC_KEY(BR06), SMC_KEY(BR07), SMC_KEY(BR08), SMC_KEY(BR09),
+	SMC_KEY(BR10), SMC_KEY(BR11), SMC_KEY(BR12), SMC_KEY(BR13), SMC_KEY(BR14),
+};
+
+static unsigned int macsmc_battery_cell_count(const struct macsmc_power *power)
+{
+	if (!power->num_cells)
+		return 0;
+	return min_t(unsigned int, power->num_cells, MACSMC_BATT_MAX_CELLS);
+}
+
+static int macsmc_battery_read_pack_r_mohm(struct macsmc_power *power,
+					   unsigned int *cell_r,
+					   unsigned int *pack_r)
+{
+	unsigned int n = macsmc_battery_cell_count(power);
+	unsigned int i, sum = 0;
+	u16 r;
+
+	if (!n)
+		return -ENODATA;
+	if (power->has_cell_r) {
+		for (i = 0; i < n; i++) {
+			if (apple_smc_read_u16(power->smc, macsmc_cell_r_keys[i], &r) < 0 ||
+			    r < 5 || r > 2000)
+				return -EIO;
+			if (cell_r)
+				cell_r[i] = r;
+			sum += r;
+		}
+		if (pack_r)
+			*pack_r = sum;
+		return 0;
+	}
+	if (power->has_br0w) {
+		if (apple_smc_read_u16(power->smc, SMC_KEY(BR0W), &r) < 0 ||
+		    r < 5 || r > 2000)
+			return -EIO;
+		if (cell_r) {
+			for (i = 0; i < n; i++)
+				cell_r[i] = r;
+		}
+		if (pack_r)
+			*pack_r = (unsigned int)r * n;
+		return 0;
+	}
+	return -ENODATA;
+}
+
 static ssize_t charge_full_nominal_show(struct device *dev,
 					struct device_attribute *attr,
 					char *buf)
@@ -1139,11 +1263,745 @@ static ssize_t charge_full_nominal_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(charge_full_nominal);
 
+static ssize_t cell_voltages_uv_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	unsigned int i, n = macsmc_battery_cell_count(power);
+	int len = 0;
+
+	for (i = 0; i < n; i++) {
+		u16 mv;
+
+		if (apple_smc_read_u16(power->smc, macsmc_cell_v_keys[i], &mv) < 0)
+			return -EIO;
+		len += sysfs_emit_at(buf, len, "%s%u", i ? " " : "",
+				     (unsigned int)mv * 1000U);
+	}
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+static DEVICE_ATTR_RO(cell_voltages_uv);
+
+static ssize_t voltage_cell_min_uv_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u16 mv;
+	int ret;
+
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(BCMW), &mv);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%u\n", (unsigned int)mv * 1000U);
+}
+static DEVICE_ATTR_RO(voltage_cell_min_uv);
+
+static ssize_t voltage_cell_max_uv_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u16 mv;
+	int ret;
+
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(BCMV), &mv);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%u\n", (unsigned int)mv * 1000U);
+}
+static DEVICE_ATTR_RO(voltage_cell_max_uv);
+
+static ssize_t voltage_cell_delta_uv_show(struct device *dev,
+					  struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u16 vmax, vmin;
+	int ret;
+
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(BCMV), &vmax);
+	if (ret < 0)
+		return ret;
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(BCMW), &vmin);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%u\n",
+			  vmax > vmin ? (unsigned int)(vmax - vmin) * 1000U : 0U);
+}
+static DEVICE_ATTR_RO(voltage_cell_delta_uv);
+
+static ssize_t cell_resistance_mohm_show(struct device *dev,
+					 struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	unsigned int cell_r[MACSMC_BATT_MAX_CELLS] = {};
+	unsigned int i, n = macsmc_battery_cell_count(power);
+	int ret, len = 0;
+
+	ret = macsmc_battery_read_pack_r_mohm(power, cell_r, NULL);
+	if (ret < 0)
+		return ret;
+	for (i = 0; i < n; i++)
+		len += sysfs_emit_at(buf, len, "%s%u", i ? " " : "", cell_r[i]);
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+static DEVICE_ATTR_RO(cell_resistance_mohm);
+
+static ssize_t resistance_mohm_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	unsigned int pack_r = 0;
+	int ret;
+
+	ret = macsmc_battery_read_pack_r_mohm(power, NULL, &pack_r);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%u\n", pack_r);
+}
+static DEVICE_ATTR_RO(resistance_mohm);
+
+static ssize_t ra_table_mohm_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	unsigned int i;
+	int len = 0;
+
+	for (i = 0; i < MACSMC_BATT_RA_POINTS; i++) {
+		u16 r;
+
+		if (apple_smc_read_u16(power->smc, macsmc_ra_keys[i], &r) < 0)
+			return -EIO;
+		len += sysfs_emit_at(buf, len, "%s%u", i ? " " : "", r);
+	}
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+static DEVICE_ATTR_RO(ra_table_mohm);
+
+static ssize_t cell_qmax_uah_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	unsigned int i, n = macsmc_battery_cell_count(power);
+	int len = 0;
+
+	for (i = 0; i < n; i++) {
+		u16 mah;
+
+		if (apple_smc_read_u16(power->smc, macsmc_cell_qmax_keys[i], &mah) < 0)
+			return -EIO;
+		len += sysfs_emit_at(buf, len, "%s%u", i ? " " : "",
+				     (unsigned int)mah * 1000U);
+	}
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+static DEVICE_ATTR_RO(cell_qmax_uah);
+
+static ssize_t cell_dod_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	unsigned int i, n = macsmc_battery_cell_count(power);
+	int len = 0;
+
+	for (i = 0; i < n; i++) {
+		u16 dod;
+
+		if (apple_smc_read_u16(power->smc, macsmc_cell_dod_keys[i], &dod) < 0)
+			return -EIO;
+		len += sysfs_emit_at(buf, len, "%s%u", i ? " " : "", dod);
+	}
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+static DEVICE_ATTR_RO(cell_dod);
+
+static ssize_t chem_id_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u8 raw[4];
+	int ret;
+
+	ret = apple_smc_read(power->smc, SMC_KEY(B0CI), raw, sizeof(raw));
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "0x%02x%02x%02x%02x\n",
+			  raw[0], raw[1], raw[2], raw[3]);
+}
+static DEVICE_ATTR_RO(chem_id);
+
+static ssize_t max_instant_power_mw_show(struct device *dev,
+					 struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u16 val;
+	int ret;
+
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(BIMX), &val);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%u\n", val);
+}
+static DEVICE_ATTR_RO(max_instant_power_mw);
+
+static ssize_t cell_temps_dc_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u16 t1, t2;
+	int ret;
+
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(B1AT), &t1);
+	if (ret < 0)
+		return ret;
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(B2AT), &t2);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%u %u\n", t1, t2);
+}
+static DEVICE_ATTR_RO(cell_temps_dc);
+
+static ssize_t lifetime_stats_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	s16 cm = 0, cx = 0, ic = 0, id = 0, tm = 0, tx = 0, ta = 0;
+	u32 to = 0;
+	s32 ts = 0;
+
+	apple_smc_read_s16(power->smc, SMC_KEY(BLCM), &cm);
+	apple_smc_read_s16(power->smc, SMC_KEY(BLCX), &cx);
+	apple_smc_read_s16(power->smc, SMC_KEY(BLIC), &ic);
+	apple_smc_read_s16(power->smc, SMC_KEY(BLID), &id);
+	apple_smc_read_s16(power->smc, SMC_KEY(BLTM), &tm);
+	apple_smc_read_s16(power->smc, SMC_KEY(BLTX), &tx);
+	apple_smc_read_s16(power->smc, SMC_KEY(BLTA), &ta);
+	apple_smc_read_u32(power->smc, SMC_KEY(BLTO), &to);
+	apple_smc_read_s32(power->smc, SMC_KEY(BLTS), &ts);
+
+	return sysfs_emit(buf,
+		"cell_min_mv=%d cell_max_mv=%d max_chg_ma=%d max_dsg_ma=%d temp_min_c=%d temp_max_c=%d temp_avg_dc=%d op_time=%u state_time=%d\n",
+		cm, cx, ic, id, tm, tx, ta, to, ts);
+}
+static DEVICE_ATTR_RO(lifetime_stats);
+
+static ssize_t upo_count_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u16 cnt = 0;
+	int ret;
+
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(UPOC), &cnt);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%u\n", cnt);
+}
+static DEVICE_ATTR_RO(upo_count);
+
+static ssize_t upo_flags_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u8 flg = 0;
+	int ret;
+
+	ret = apple_smc_read_u8(power->smc, SMC_KEY(UPOF), &flg);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "0x%02x\n", flg);
+}
+static DEVICE_ATTR_RO(upo_flags);
+
+static ssize_t pack_status_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u8 raw[2] = {};
+	int ret;
+
+	ret = apple_smc_read(power->smc, SMC_KEY(B0PS), raw, sizeof(raw));
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "0x%02x%02x\n", raw[0], raw[1]);
+}
+static DEVICE_ATTR_RO(pack_status);
+
+static ssize_t safety_status_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u16 st = 0;
+	s16 s1 = 0, sr = 0;
+	int ret;
+
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(B0SS), &st);
+	if (ret < 0)
+		return ret;
+	if (power->has_b0s1)
+		apple_smc_read_s16(power->smc, SMC_KEY(B0S1), &s1);
+	if (power->has_b0sr)
+		apple_smc_read_s16(power->smc, SMC_KEY(B0SR), &sr);
+	return sysfs_emit(buf, "0x%04x s1=%d sr=%d\n", st, s1, sr);
+}
+static DEVICE_ATTR_RO(safety_status);
+
+static ssize_t charger_power_state_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u32 st = 0;
+	int ret;
+
+	ret = apple_smc_read_u32(power->smc, SMC_KEY(CHPS), &st);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "0x%08x\n", st);
+}
+static DEVICE_ATTR_RO(charger_power_state);
+
+static ssize_t macsmc_hex_blob_show(struct apple_smc *smc, smc_key key,
+				    size_t max_len, char *buf)
+{
+	u8 raw[112];
+	size_t n = min(max_len, sizeof(raw));
+	int ret;
+
+	ret = apple_smc_read(smc, key, raw, n);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%*phN\n", ret, raw);
+}
+
+static ssize_t lifetime_raw_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+
+	return macsmc_hex_blob_show(power->smc, SMC_KEY(BLTP), 112, buf);
+}
+static DEVICE_ATTR_RO(lifetime_raw);
+
+static ssize_t diag_info_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+
+	return macsmc_hex_blob_show(power->smc, SMC_KEY(BDBI), 17, buf);
+}
+static DEVICE_ATTR_RO(diag_info);
+
+static ssize_t date_of_first_use_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+
+	return macsmc_hex_blob_show(power->smc, SMC_KEY(BDFU), 8, buf);
+}
+static DEVICE_ATTR_RO(date_of_first_use);
+
+static ssize_t btra_raw_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+
+	return macsmc_hex_blob_show(power->smc, SMC_KEY(BTRA), 20, buf);
+}
+static DEVICE_ATTR_RO(btra_raw);
+
+static ssize_t btrs_pct_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u8 val = 100;
+	int ret;
+
+	ret = apple_smc_read_u8(power->smc, SMC_KEY(BTRS), &val);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%u\n", val);
+}
+static DEVICE_ATTR_RO(btrs_pct);
+
+static ssize_t btrt_mc_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	int val = 0;
+	int ret;
+
+	ret = apple_smc_read_f32_scaled(power->smc, SMC_KEY(BTRT), &val, 1000);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%d\n", val);
+}
+static DEVICE_ATTR_RO(btrt_mc);
+
+static ssize_t upo_status_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	bool upor = false;
+	u8 upos = 0, upot = 0;
+
+	if (power->has_upor)
+		apple_smc_read_flag(power->smc, SMC_KEY(UPOR), &upor);
+	if (power->has_upos)
+		apple_smc_read_u8(power->smc, SMC_KEY(UPOS), &upos);
+	if (power->has_upot)
+		apple_smc_read_u8(power->smc, SMC_KEY(UPOT), &upot);
+	return sysfs_emit(buf, "recovery=%u status=0x%02x thresh=%u\n",
+			  upor ? 1U : 0U, upos, upot);
+}
+static DEVICE_ATTR_RO(upo_status);
+
 static struct attribute *macsmc_battery_attrs[] = {
 	&dev_attr_charge_full_nominal.attr,
+	&dev_attr_cell_voltages_uv.attr,
+	&dev_attr_voltage_cell_min_uv.attr,
+	&dev_attr_voltage_cell_max_uv.attr,
+	&dev_attr_voltage_cell_delta_uv.attr,
+	&dev_attr_cell_resistance_mohm.attr,
+	&dev_attr_resistance_mohm.attr,
+	&dev_attr_ra_table_mohm.attr,
+	&dev_attr_cell_qmax_uah.attr,
+	&dev_attr_cell_dod.attr,
+	&dev_attr_chem_id.attr,
+	&dev_attr_max_instant_power_mw.attr,
+	&dev_attr_cell_temps_dc.attr,
+	&dev_attr_lifetime_stats.attr,
+	&dev_attr_upo_count.attr,
+	&dev_attr_upo_flags.attr,
+	&dev_attr_upo_status.attr,
+	&dev_attr_btra_raw.attr,
+	&dev_attr_btrs_pct.attr,
+	&dev_attr_btrt_mc.attr,
+	&dev_attr_pack_status.attr,
+	&dev_attr_safety_status.attr,
+	&dev_attr_charger_power_state.attr,
+	&dev_attr_lifetime_raw.attr,
+	&dev_attr_diag_info.attr,
+	&dev_attr_date_of_first_use.attr,
 	NULL,
 };
-ATTRIBUTE_GROUPS(macsmc_battery);
+
+static umode_t macsmc_battery_attr_is_visible(struct kobject *kobj,
+					      struct attribute *attr, int n)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct power_supply *psy = to_power_supply(dev);
+	struct macsmc_power *power = power_supply_get_drvdata(psy);
+
+	if (attr == &dev_attr_charge_full_nominal.attr)
+		return power->has_b0nc ? attr->mode : 0;
+	if (attr == &dev_attr_cell_voltages_uv.attr)
+		return power->has_cell_volt ? attr->mode : 0;
+	if (attr == &dev_attr_voltage_cell_min_uv.attr ||
+	    attr == &dev_attr_voltage_cell_max_uv.attr ||
+	    attr == &dev_attr_voltage_cell_delta_uv.attr)
+		return power->has_cell_minmax ? attr->mode : 0;
+	if (attr == &dev_attr_cell_resistance_mohm.attr ||
+	    attr == &dev_attr_resistance_mohm.attr)
+		return (power->has_cell_r || power->has_br0w) ? attr->mode : 0;
+	if (attr == &dev_attr_ra_table_mohm.attr)
+		return power->has_ra_table ? attr->mode : 0;
+	if (attr == &dev_attr_cell_qmax_uah.attr)
+		return power->has_cell_qmax ? attr->mode : 0;
+	if (attr == &dev_attr_cell_dod.attr)
+		return power->has_cell_dod ? attr->mode : 0;
+	if (attr == &dev_attr_chem_id.attr)
+		return power->has_chem_id ? attr->mode : 0;
+	if (attr == &dev_attr_max_instant_power_mw.attr)
+		return power->has_bimx ? attr->mode : 0;
+	if (attr == &dev_attr_cell_temps_dc.attr)
+		return power->has_cell_temps ? attr->mode : 0;
+	if (attr == &dev_attr_lifetime_stats.attr)
+		return power->has_lifetime ? attr->mode : 0;
+	if (attr == &dev_attr_upo_count.attr)
+		return power->has_upoc ? attr->mode : 0;
+	if (attr == &dev_attr_upo_flags.attr)
+		return power->has_upof ? attr->mode : 0;
+	if (attr == &dev_attr_upo_status.attr)
+		return (power->has_upor || power->has_upos || power->has_upot) ? attr->mode : 0;
+	if (attr == &dev_attr_btra_raw.attr)
+		return power->has_btra ? attr->mode : 0;
+	if (attr == &dev_attr_btrs_pct.attr)
+		return power->has_btrs ? attr->mode : 0;
+	if (attr == &dev_attr_btrt_mc.attr)
+		return power->has_btrt ? attr->mode : 0;
+	if (attr == &dev_attr_pack_status.attr)
+		return power->has_b0ps ? attr->mode : 0;
+	if (attr == &dev_attr_safety_status.attr)
+		return power->has_b0ss ? attr->mode : 0;
+	if (attr == &dev_attr_charger_power_state.attr)
+		return power->has_chps ? attr->mode : 0;
+	if (attr == &dev_attr_lifetime_raw.attr)
+		return power->has_bltp ? attr->mode : 0;
+	if (attr == &dev_attr_diag_info.attr)
+		return power->has_bdbi ? attr->mode : 0;
+	if (attr == &dev_attr_date_of_first_use.attr)
+		return power->has_bdfu ? attr->mode : 0;
+	return attr->mode;
+}
+
+static const struct attribute_group macsmc_battery_group = {
+	.attrs = macsmc_battery_attrs,
+	.is_visible = macsmc_battery_attr_is_visible,
+};
+
+static const struct attribute_group *macsmc_battery_groups[] = {
+	&macsmc_battery_group,
+	NULL,
+};
+
+int macsmc_battery_get_telemetry(struct macsmc_battery_telemetry *out)
+{
+	struct macsmc_power *power;
+	unsigned int i, n;
+	u8 buic;
+	u16 vu16;
+	s16 vs16;
+	s32 vs32;
+	u32 vu32;
+	int temp_mc;
+	u64 now;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	out->soc_pct = -1;
+	out->temp_dc = 250;
+
+	guard(mutex)(&macsmc_power_dbg_lock);
+	power = g_power;
+	if (!power || !power->batt)
+		return -ENODEV;
+
+	n = macsmc_battery_cell_count(power);
+	out->num_cells = n;
+	out->on_ac = true;
+	if (power->has_chis && !apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &vu32))
+		out->on_ac = vu32 != 0;
+	if (!apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &buic) && buic <= 100)
+		out->soc_pct = buic;
+
+	if (power->has_tb0t &&
+	    !apple_smc_read_f32_scaled(power->smc, SMC_KEY(TB0T), &temp_mc, 1000) &&
+	    temp_mc >= -30000 && temp_mc <= 90000) {
+		out->temp_dc = temp_mc / 100;
+	} else if (!apple_smc_read_u16(power->smc, SMC_KEY(B0AT), &vu16) &&
+		   vu16 >= 2431 && vu16 <= 3631) {
+		out->temp_dc = (int)vu16 - 2731;
+	}
+
+	if (!apple_smc_read_u16(power->smc, SMC_KEY(B0AV), &vu16))
+		out->pack_mv = vu16;
+	if (!apple_smc_read_s16(power->smc, SMC_KEY(B0AC), &vs16))
+		out->pack_ma = vs16;
+	if (!apple_smc_read_s32(power->smc, SMC_KEY(B0AP), &vs32))
+		out->pack_mw = vs32;
+
+	if (power->has_cell_volt) {
+		for (i = 0; i < n; i++) {
+			if (!apple_smc_read_u16(power->smc, macsmc_cell_v_keys[i], &vu16))
+				out->cell_mv[i] = vu16;
+		}
+	}
+	if (power->has_cell_minmax) {
+		if (!apple_smc_read_u16(power->smc, SMC_KEY(BCMW), &vu16) &&
+		    vu16 >= 2500 && vu16 <= 4600)
+			out->cell_min_mv = vu16;
+		if (!apple_smc_read_u16(power->smc, SMC_KEY(BCMV), &vu16) &&
+		    vu16 >= 2500 && vu16 <= 4600)
+			out->cell_max_mv = vu16;
+	}
+
+	macsmc_battery_read_pack_r_mohm(power, out->cell_r_mohm, &out->pack_r_mohm);
+
+	/* Refresh slow-changing RaTable (BR00..BR14), BITV, and ChemID every 60 s */
+	now = ktime_get_ns();
+	if (!power->ra_cache_ns || now - power->ra_cache_ns >= 60ULL * NSEC_PER_SEC) {
+		if (power->has_bitv &&
+		    !apple_smc_read_u16(power->smc, SMC_KEY(BITV), &vu16) &&
+		    vu16 >= 6000 && vu16 <= 15000)
+			power->vcut_mv_cache = vu16;
+		if (power->has_chem_id) {
+			u8 raw[4];
+
+			if (apple_smc_read(power->smc, SMC_KEY(B0CI), raw, sizeof(raw)) == 4)
+				power->chem_id_cache = ((u32)raw[0] << 24) |
+						       ((u32)raw[1] << 16) |
+						       ((u32)raw[2] << 8) | raw[3];
+		}
+		if (power->has_ra_table) {
+			bool ok = true;
+
+			for (i = 0; i < MACSMC_BATT_RA_POINTS; i++) {
+				if (apple_smc_read_u16(power->smc, macsmc_ra_keys[i], &vu16) < 0 ||
+				    vu16 < 5 || vu16 > 3000) {
+					ok = false;
+					break;
+				}
+				power->ra_cache_mohm[i] = vu16;
+			}
+			power->ra_cache_valid = ok;
+		}
+		if (power->has_upoc &&
+		    !apple_smc_read_u16(power->smc, SMC_KEY(UPOC), &vu16))
+			power->upo_count_cache = vu16;
+		if (power->has_upof &&
+		    !apple_smc_read_u8(power->smc, SMC_KEY(UPOF), &buic))
+			power->upo_flags_cache = buic;
+		power->ra_cache_ns = now;
+	}
+
+	out->vcut_mv = power->vcut_mv_cache;
+	out->chem_id = power->chem_id_cache;
+	out->upo_count = power->upo_count_cache;
+	out->upo_flags = power->upo_flags_cache;
+	out->btrs_pct = 100;
+	if (power->has_btrs && !apple_smc_read_u8(power->smc, SMC_KEY(BTRS), &buic) &&
+	    buic <= 100)
+		out->btrs_pct = buic;
+	if (power->has_btrt)
+		apple_smc_read_f32_scaled(power->smc, SMC_KEY(BTRT), &out->btrt_mc, 1000);
+	if (power->has_upor) {
+		bool upor = false;
+
+		if (!apple_smc_read_flag(power->smc, SMC_KEY(UPOR), &upor))
+			out->upo_recovery = upor ? 1 : 0;
+	}
+	if (power->has_upos && !apple_smc_read_u8(power->smc, SMC_KEY(UPOS), &buic))
+		out->upo_status = buic;
+	if (power->has_upot && !apple_smc_read_u8(power->smc, SMC_KEY(UPOT), &buic))
+		out->upo_thresh = buic;
+	if (power->has_b0ps) {
+		u8 raw[2];
+
+		if (apple_smc_read(power->smc, SMC_KEY(B0PS), raw, sizeof(raw)) == 2)
+			out->pack_status = ((u16)raw[0] << 8) | raw[1];
+	}
+	if (power->has_b0ss && !apple_smc_read_u16(power->smc, SMC_KEY(B0SS), &vu16))
+		out->safety_status = vu16;
+	if (power->has_chps && !apple_smc_read_u32(power->smc, SMC_KEY(CHPS), &vu32))
+		out->charger_power_state = vu32;
+	if (power->ra_cache_valid) {
+		memcpy(out->ra_table_mohm, power->ra_cache_mohm,
+		       sizeof(out->ra_table_mohm));
+		out->ra_table_valid = true;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(macsmc_battery_get_telemetry);
+
+bool macsmc_battery_is_present(void)
+{
+	guard(mutex)(&macsmc_power_dbg_lock);
+	return g_power && g_power->batt;
+}
+EXPORT_SYMBOL_GPL(macsmc_battery_is_present);
+
+int macsmc_power_set_thermal_charge_limit(bool throttle)
+{
+	struct power_supply *batt = NULL;
+	int cur, ret = 0;
+
+	guard(mutex)(&macsmc_power_dbg_lock);
+	if (!g_power || !g_power->batt)
+		return -ENODEV;
+
+	scoped_guard(mutex, &g_power->charge_lock) {
+		struct macsmc_power *power = g_power;
+
+		if (throttle) {
+			if (power->thermal_charge_throttled)
+				return 0;
+			/* Never override explicit user inhibit/force-discharge/auto-discharge */
+			cur = macsmc_battery_get_charge_behaviour_locked(power);
+			if (cur != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)
+				return 0;
+			ret = macsmc_battery_set_charge_behaviour(power,
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
+			if (ret >= 0) {
+				power->thermal_charge_throttled = true;
+				batt = power->batt;
+			}
+		} else {
+			if (!power->thermal_charge_throttled)
+				return 0;
+			power->thermal_charge_throttled = false;
+			ret = macsmc_battery_set_charge_behaviour(power,
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
+			if (ret >= 0)
+				batt = power->batt;
+		}
+	}
+	if (batt)
+		power_supply_changed(batt);
+	return ret < 0 ? ret : 0;
+}
+EXPORT_SYMBOL_GPL(macsmc_power_set_thermal_charge_limit);
+
+static ssize_t adapter_info_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	u16 ac_i = 0;
+	u8 ac_n = 0, acap = 0, ac_p = 0, ac_q = 0, ac_r = 0, ac_t = 0;
+	u8 acid = 0, aclc = 0, accf = 0, acdl = 0;
+
+	apple_smc_read_u16(power->smc, SMC_KEY(AC-I), &ac_i);
+	apple_smc_read_u8(power->smc, SMC_KEY(AC-N), &ac_n);
+	apple_smc_read_u8(power->smc, SMC_KEY(ACAP), &acap);
+	apple_smc_read_u8(power->smc, SMC_KEY(AC-P), &ac_p);
+	apple_smc_read_u8(power->smc, SMC_KEY(AC-Q), &ac_q);
+	apple_smc_read_u8(power->smc, SMC_KEY(AC-R), &ac_r);
+	apple_smc_read_u8(power->smc, SMC_KEY(AC-T), &ac_t);
+	if (power->has_acid)
+		apple_smc_read_u8(power->smc, SMC_KEY(ACID), &acid);
+	if (power->has_aclc)
+		apple_smc_read_u8(power->smc, SMC_KEY(ACLC), &aclc);
+	if (power->has_accf)
+		apple_smc_read_u8(power->smc, SMC_KEY(ACCF), &accf);
+	if (power->has_acdl)
+		apple_smc_read_u8(power->smc, SMC_KEY(ACDL), &acdl);
+
+	return sysfs_emit(buf,
+			  "current_ma=%u ports=%u power_state=%u p=%u q=%u r=%u t=%u id=%u lc=%u cf=%u dl=0x%02x\n",
+			  ac_i, ac_n, acap, ac_p, ac_q, ac_r, ac_t, acid, aclc, accf, acdl);
+}
+static DEVICE_ATTR_RO(adapter_info);
+
+static struct attribute *macsmc_ac_attrs[] = {
+	&dev_attr_adapter_info.attr,
+	NULL,
+};
+
+static umode_t macsmc_ac_attr_is_visible(struct kobject *kobj,
+					 struct attribute *attr, int n)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct power_supply *psy = to_power_supply(dev);
+	struct macsmc_power *power = power_supply_get_drvdata(psy);
+
+	if (attr == &dev_attr_adapter_info.attr)
+		return power->has_ac_info ? attr->mode : 0;
+	return attr->mode;
+}
+
+static const struct attribute_group macsmc_ac_group = {
+	.attrs = macsmc_ac_attrs,
+	.is_visible = macsmc_ac_attr_is_visible,
+};
+
+static const struct attribute_group *macsmc_ac_groups[] = {
+	&macsmc_ac_group,
+	NULL,
+};
 
 /*
  * PDTR is the power the system takes from the adapter (DC in) now, in watts.
@@ -1590,11 +2448,75 @@ static int macsmc_power_probe(struct platform_device *pdev)
 
 		macsmc_battery_init_cells(power);
 
+		/* Probe extended per-cell, impedance, RaTable & lifetime SMC keys */
+		{
+			unsigned int ci, nc = macsmc_battery_cell_count(power);
+
+			power->has_chis = apple_smc_key_exists(smc, SMC_KEY(CHIS));
+			power->has_tb0t = apple_smc_key_exists(smc, SMC_KEY(TB0T));
+			power->has_bitv = apple_smc_key_exists(smc, SMC_KEY(BITV));
+			power->has_br0w = apple_smc_key_exists(smc, SMC_KEY(BR0W));
+			power->has_cell_minmax =
+				apple_smc_key_exists(smc, SMC_KEY(BCMW)) &&
+				apple_smc_key_exists(smc, SMC_KEY(BCMV));
+			power->has_chem_id = apple_smc_key_exists(smc, SMC_KEY(B0CI));
+			power->has_bimx = apple_smc_key_exists(smc, SMC_KEY(BIMX));
+			power->has_cell_temps =
+				apple_smc_key_exists(smc, SMC_KEY(B1AT)) &&
+				apple_smc_key_exists(smc, SMC_KEY(B2AT));
+			power->has_lifetime =
+				apple_smc_key_exists(smc, SMC_KEY(BLCM)) &&
+				apple_smc_key_exists(smc, SMC_KEY(BLCX));
+			power->has_upoc = apple_smc_key_exists(smc, SMC_KEY(UPOC));
+			power->has_upof = apple_smc_key_exists(smc, SMC_KEY(UPOF));
+			power->has_upor = apple_smc_key_exists(smc, SMC_KEY(UPOR));
+			power->has_upos = apple_smc_key_exists(smc, SMC_KEY(UPOS));
+			power->has_upot = apple_smc_key_exists(smc, SMC_KEY(UPOT));
+			power->has_btra = apple_smc_key_exists(smc, SMC_KEY(BTRA));
+			power->has_btrs = apple_smc_key_exists(smc, SMC_KEY(BTRS));
+			power->has_btrt = apple_smc_key_exists(smc, SMC_KEY(BTRT));
+			power->has_b0ps = apple_smc_key_exists(smc, SMC_KEY(B0PS));
+			power->has_b0ss = apple_smc_key_exists(smc, SMC_KEY(B0SS));
+			power->has_b0s1 = apple_smc_key_exists(smc, SMC_KEY(B0S1));
+			power->has_b0sr = apple_smc_key_exists(smc, SMC_KEY(B0SR));
+			power->has_chps = apple_smc_key_exists(smc, SMC_KEY(CHPS));
+			power->has_bltp = apple_smc_key_exists(smc, SMC_KEY(BLTP));
+			power->has_bdbi = apple_smc_key_exists(smc, SMC_KEY(BDBI));
+			power->has_bdfu = apple_smc_key_exists(smc, SMC_KEY(BDFU));
+
+			if (nc > 0) {
+				bool v_ok = true, r_ok = true, q_ok = true, d_ok = true;
+
+				for (ci = 0; ci < nc; ci++) {
+					if (!apple_smc_key_exists(smc, macsmc_cell_v_keys[ci]))
+						v_ok = false;
+					if (!apple_smc_key_exists(smc, macsmc_cell_r_keys[ci]))
+						r_ok = false;
+					if (!apple_smc_key_exists(smc, macsmc_cell_qmax_keys[ci]))
+						q_ok = false;
+					if (!apple_smc_key_exists(smc, macsmc_cell_dod_keys[ci]))
+						d_ok = false;
+				}
+				power->has_cell_volt = v_ok;
+				power->has_cell_r = r_ok;
+				power->has_cell_qmax = q_ok;
+				power->has_cell_dod = d_ok;
+			}
+			power->has_ra_table = true;
+			for (ci = 0; ci < MACSMC_BATT_RA_POINTS; ci++) {
+				if (!apple_smc_key_exists(smc, macsmc_ra_keys[ci])) {
+					power->has_ra_table = false;
+					break;
+				}
+			}
+		}
+
 		/* Enable critical shutdown notifications by reading status once */
 		macsmc_battery_read_bcf0(power, &val32);
 
 		psy_cfg = (struct power_supply_config){
 			.drv_data = power,
+			.attr_grp = macsmc_battery_groups,
 		};
 		/*
 		 * Only expose B0NC where gas-gauge capacities are known to be
@@ -1604,7 +2526,7 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		if (power->b0rm_native &&
 		    apple_smc_get_key_info(power->smc, SMC_KEY(B0NC), &info) >= 0 &&
 		    macsmc_b0nc_key_usable(&info))
-			psy_cfg.attr_grp = macsmc_battery_groups;
+			power->has_b0nc = true;
 
 		power->batt = devm_power_supply_register(dev, &power->batt_desc, &psy_cfg);
 		if (IS_ERR(power->batt)) {
@@ -1646,8 +2568,19 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		power->ac_desc.properties = props;
 		power->ac_desc.num_properties = nprops;
 
+		power->has_acid = apple_smc_key_exists(power->smc, SMC_KEY(ACID));
+		power->has_aclc = apple_smc_key_exists(power->smc, SMC_KEY(ACLC));
+		power->has_accf = apple_smc_key_exists(power->smc, SMC_KEY(ACCF));
+		power->has_acdl = apple_smc_key_exists(power->smc, SMC_KEY(ACDL));
+		power->has_ac_info =
+			apple_smc_key_exists(power->smc, SMC_KEY(AC-I)) ||
+			apple_smc_key_exists(power->smc, SMC_KEY(AC-N)) ||
+			apple_smc_key_exists(power->smc, SMC_KEY(ACAP)) ||
+			power->has_acid;
+
 		psy_cfg = (struct power_supply_config){
 			.drv_data = power,
+			.attr_grp = macsmc_ac_groups,
 		};
 		power->ac = devm_power_supply_register(dev, &power->ac_desc, &psy_cfg);
 		if (IS_ERR(power->ac)) {
@@ -1689,6 +2622,14 @@ static void macsmc_power_remove(struct platform_device *pdev)
 	if (g_power == power)
 		g_power = NULL;
 	mutex_unlock(&macsmc_power_dbg_lock);
+
+	scoped_guard(mutex, &power->charge_lock) {
+		if (power->thermal_charge_throttled) {
+			power->thermal_charge_throttled = false;
+			macsmc_battery_set_charge_behaviour(power,
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
+		}
+	}
 
 	disable_delayed_work_sync(&power->dbg_log_work);
 	cancel_work_sync(&power->critical_work);
