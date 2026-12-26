@@ -79,6 +79,7 @@ obj-$(CONFIG_APPLE_T8132_PLATFORM_HANDOFF) += t8132-platform-handoff.o t8132-pla
 obj-$(CONFIG_APPLE_T8132_PLATFORM_KUNIT_TEST) += t8132-platform-test.o
 
 obj-$(CONFIG_APPLE_CLPC) += clpc.o
+obj-$(CONFIG_APPLE_CLPC) += apple-pmu-fw.o
 
 obj-$(CONFIG_APPLE_REGVIEW) += apple-regview.o
 apple-regview-y := regview.o
