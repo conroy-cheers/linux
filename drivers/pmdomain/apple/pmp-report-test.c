@@ -368,6 +368,81 @@ static void pmp_t600x_avd_dvfs_word(struct kunit *test)
 			0x2000000000000000ULL);
 }
 
+static void pmp_ptd_irq_offsets_t8132(struct kunit *test)
+{
+	/* T8132 FAST-DIE-CE[0]: entry 465, vector 12 (AIC IRQ 894), v1 layout. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_status_off(465), 0x18038U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_enable_off(465), 0x18138U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_en_set_off(465), 0x18238U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_en_clr_off(465), 0x18338U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_bit(465), BIT(17));
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_off(465, true), 0x184e8U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_shift(465, true), 8U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_value(0, 465, 12, true), 0x00000c00U);
+	/* Preserves sibling entries in the same 32-bit vector register. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_value(0x0d00000bU, 465, 12, true),
+			0x0d000c0bU);
+
+	/* T8132 LTS-VOLT-CAP[0]: entry 475, vector 10 (AIC IRQ 892), v1 layout. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_status_off(475), 0x18038U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_bit(475), BIT(27));
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_off(475, true), 0x184ecU);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_shift(475, true), 24U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_value(0, 475, 10, true), 0x0a000000U);
+
+	/* Odd 4-entry word (entry 468 = word 117) selects the +0x200 bank in v1. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_off(468, true), 0x186e8U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_shift(468, true), 0U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_value(0, 468, 13, true), 0x0000000dU);
+
+	/* Entry 1 (PMP-STATUS, vector 11). */
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_status_off(1), 0x18000U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_bit(1), BIT(1));
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_off(1, true), 0x18400U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_value(0, 1, 11, true), 0x00000b00U);
+}
+
+static void pmp_ptd_irq_offsets_v0(struct kunit *test)
+{
+	/* Legacy v0 layout: 8 entries per 32-bit word, 4 bits per entry, no +0x200 bank. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_off(465, false), 0x184e8U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_shift(465, false), 4U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_value(0, 465, 12, false), 0x000000c0U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_off(468, false), 0x184e8U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_shift(468, false), 16U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_ptd_irq_vec_value(0, 468, 12, false), 0x000c0000U);
+}
+
+static void pmp_lts_vcap_decode(struct kunit *test)
+{
+	u16 cap_mv = 0;
+	bool urgent = true;
+
+	/* Raw 0 is a no-op / no cap update. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_lts_vcap_decode(0, 0, &cap_mv, &urgent));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_lts_vcap_decode(BIT_ULL(8), 0, &cap_mv, &urgent));
+
+	/* 0xff => 255 * 5 + 125 = 1400 mV (unlimited on T8132). */
+	KUNIT_EXPECT_TRUE(test, apple_pmp_lts_vcap_decode(0xffULL, 0, &cap_mv, &urgent));
+	KUNIT_EXPECT_EQ(test, cap_mv, 1400U);
+	KUNIT_EXPECT_FALSE(test, urgent);
+
+	/* 0x1ac => raw 172 => 172 * 5 + 125 = 985 mV, urgent = true. */
+	KUNIT_EXPECT_TRUE(test, apple_pmp_lts_vcap_decode(0x1acULL, 0, &cap_mv, &urgent));
+	KUNIT_EXPECT_EQ(test, cap_mv, 985U);
+	KUNIT_EXPECT_TRUE(test, urgent);
+
+	/* Lane 1 occupies bits [21:11]: raw 1 => 130 mV. */
+	KUNIT_EXPECT_TRUE(test,
+			  apple_pmp_lts_vcap_decode(0x00ffULL | (0x001ULL << 11), 1,
+						    &cap_mv, &urgent));
+	KUNIT_EXPECT_EQ(test, cap_mv, 130U);
+	KUNIT_EXPECT_FALSE(test, urgent);
+
+	/* Out-of-range lane is rejected. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_lts_vcap_decode(~0ULL, 5, &cap_mv, &urgent));
+}
+
 static struct kunit_case apple_pmp_report_cases[] = {
 	KUNIT_CASE(pmp_ranges_t6030),
 	KUNIT_CASE(pmp_request_word_replay),
@@ -387,6 +462,9 @@ static struct kunit_case apple_pmp_report_cases[] = {
 	KUNIT_CASE(pmp_bootargs_reject_integer_width),
 	KUNIT_CASE(pmp_dvfs_words),
 	KUNIT_CASE(pmp_t600x_avd_dvfs_word),
+	KUNIT_CASE(pmp_ptd_irq_offsets_t8132),
+	KUNIT_CASE(pmp_ptd_irq_offsets_v0),
+	KUNIT_CASE(pmp_lts_vcap_decode),
 	{}
 };
 
