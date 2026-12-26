@@ -9,6 +9,7 @@
  * them in place, without copies.
  */
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-chain.h>
@@ -20,11 +21,13 @@
 #include <linux/mm.h>
 #include <linux/pm_runtime.h>
 #include <linux/sizes.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/clpc.h>
 #include <linux/spinlock.h>
 #include <linux/sync_file.h>
 #include <linux/sysfs.h>
@@ -44,6 +47,32 @@
 #include <drm/ane_accel.h>
 
 #include "ane_h16_accel.h"
+
+/*
+ * AppleT8132CLPC ANEForcedIdleLimiter (0xfffffe0009fb2da8) engine-side
+ * forced-idle duty-cycle pacing: sleeps after ANE execution outside locks and
+ * dma_fence signalling whenever CLPC requests duty < 1000 permille.
+ */
+static unsigned long ane_forced_idle_count;
+module_param(ane_forced_idle_count, ulong, 0444);
+MODULE_PARM_DESC(ane_forced_idle_count,
+		 "Number of CLPC ANEForcedIdleLimiter pacing intervals applied");
+
+static void ane_h16_apply_forced_idle(u64 exec_ns)
+{
+	unsigned int duty = apple_clpc_get_ane_duty_permille();
+	u64 exec_us, idle_us;
+
+	if (duty >= 1000U || !exec_ns)
+		return;
+	if (duty < 250U)
+		duty = 250U;
+	exec_us = max_t(u64, div_u64(exec_ns, 1000ULL), 50ULL);
+	idle_us = div_u64(exec_us * (1000U - duty), duty);
+	idle_us = clamp_t(u64, idle_us, 100ULL, 20000ULL);
+	WRITE_ONCE(ane_forced_idle_count, READ_ONCE(ane_forced_idle_count) + 1);
+	usleep_range(idle_us, idle_us + (idle_us >> 2));
+}
 #include "ane_mem.h"
 
 /* Coalesce bursts of parked FD closes (e.g. process exit) into one wake. */
@@ -994,7 +1023,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	struct drm_ane_h16_buffer *buffers = NULL;
 	struct ane_h16_user_buffer *user = NULL;
 	struct ane_h16_program *p;
-	u64 start, locked, copied, done;
+	u64 start, locked, copied = 0, done = 0;
 	bool wake_held = false;
 	unsigned int i;
 	int idx, ret = 0;
@@ -1310,7 +1339,7 @@ static int ane_h16_exec_in_place(struct ane_h16_accel *a,
 {
 	struct ane_h16_program *p;
 	struct dma_fence *prev;
-	u64 start, locked, copied, done;
+	u64 start, locked, copied = 0, done = 0;
 	bool wake_held = false;
 	int ret = 0;
 
@@ -1390,6 +1419,8 @@ unlock_file:
 	mutex_unlock(&f->lock);
 out:
 	ane_h16_session_wake_put(a->session, &wake_held);
+	if (!ret && done > copied)
+		ane_h16_apply_forced_idle(done - copied);
 	return ret;
 }
 
@@ -1916,12 +1947,14 @@ static void ane_h16_sync_add_prev(struct ane_h16_sync_job *job,
  */
 static int ane_h16_exec_sync_run(struct ane_h16_accel *a,
 				 struct ane_h16_program *p,
-				 unsigned int bank)
+				 unsigned int bank,
+				 u64 *exec_ns_out)
 {
 	struct ane_h16_session *s = a->session;
-	u64 start, locked, copied, done;
+	u64 start, locked, copied, done = 0;
 	int ret;
 
+	*exec_ns_out = 0;
 	start = ktime_get_ns();
 	mutex_lock(a->session->lock);
 	if (s->asleep || s->parked) {
@@ -1944,6 +1977,8 @@ static int ane_h16_exec_sync_run(struct ane_h16_accel *a,
 	if (ret)
 		goto release;
 	done = ktime_get_ns();
+	if (done > copied)
+		*exec_ns_out = done - copied;
 	ane_h16_session_sync_bank(s, p, bank, false);
 	ane_h16_session_account(s, locked - start, copied - locked,
 				ktime_get_ns() - done, ktime_get_ns() - start);
@@ -1961,6 +1996,7 @@ static void ane_h16_sync_work(struct work_struct *work)
 	struct ane_h16_accel_file *f = job->file;
 	struct dma_fence *last = NULL;
 	unsigned long flags;
+	u64 exec_ns = 0;
 	bool cookie;
 	int idx, ret;
 
@@ -1981,7 +2017,7 @@ static void ane_h16_sync_work(struct work_struct *work)
 	} else if (!drm_dev_enter(&a->drm, &idx)) {
 		ret = -ENODEV;
 	} else {
-		ret = ane_h16_exec_sync_run(a, job->program, job->bank);
+		ret = ane_h16_exec_sync_run(a, job->program, job->bank, &exec_ns);
 		drm_dev_exit(idx);
 	}
 
@@ -1994,6 +2030,9 @@ static void ane_h16_sync_work(struct work_struct *work)
 		pm_runtime_mark_last_busy(a->drm.dev);
 		pm_runtime_put_autosuspend(a->drm.dev);
 	}
+	/* Pace back-to-back ordered sync_wq jobs outside locks & dma_fence signalling */
+	if (!ret && exec_ns)
+		ane_h16_apply_forced_idle(exec_ns);
 	for (unsigned int i = 0; i < job->prev_count; i++)
 		dma_fence_put(job->prevs[i].fence);
 	dma_fence_put(job->in_fence);
