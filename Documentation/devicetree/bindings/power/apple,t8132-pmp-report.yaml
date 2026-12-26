@@ -18,6 +18,19 @@ properties:
     const: apple,t8132-pmp-v2-report
   reg:
     maxItems: 1
+  interrupts:
+    minItems: 1
+    maxItems: 3
+    description:
+      Optional PTD interrupts for FAST-DIE-CE (vector 12, AIC IRQ 894 on
+      T8132), LTS-VOLT-CAP (vector 10, AIC IRQ 892 on T8132), and SMC-TO-PPM
+      (vector 13, AIC IRQ 895 on T8132).
+  interrupt-names:
+    minItems: 1
+    items:
+      - const: fast-die
+      - const: lts-volt-cap
+      - const: smc-to-ppm
   power-domains:
     maxItems: 1
   '#address-cells':
