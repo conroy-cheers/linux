@@ -2653,13 +2653,13 @@ static void apple_pmp_load_dt_cfg(struct apple_pmp_policy_cfg *cfg,
 		if ((int)val > cfg->max_allowed_mw)
 			cfg->max_allowed_mw = (int)val;
 	}
-	if (!of_property_read_u32(clpc_np, "apple,pkg-avg-tc-ms", &val) && val >= 50)
+	if (!of_property_read_u32(clpc_np, "apple,pkg-avg-input-tc-ms", &val) && val >= 50)
 		cfg->pkg_avg_tc_ms = val;
-	if (!of_property_read_u32(clpc_np, "apple,pkg-lowpeak-tc-ms", &val) && val >= 10)
+	if (!of_property_read_u32(clpc_np, "apple,pkg-lowpeak-input-tc-ms", &val) && val >= 10)
 		cfg->pkg_lp_tc_ms = val;
-	if (!of_property_read_u32(clpc_np, "apple,cpu-avg-tc-ms", &val) && val >= 10)
+	if (!of_property_read_u32(clpc_np, "apple,cpu-avg-input-tc-ms", &val) && val >= 10)
 		cfg->cpu_avg_tc_ms = val;
-	if (!of_property_read_u32(clpc_np, "apple,cpu-lowpeak-tc-ms", &val) && val >= 4)
+	if (!of_property_read_u32(clpc_np, "apple,cpu-lowpeak-input-tc-ms", &val) && val >= 4)
 		cfg->cpu_lp_tc_ms = val;
 	if (!of_property_read_u32_array(clpc_np, "apple,pkg-avg-pi-q24", pair, 2)) {
 		if (pair[0])
@@ -2673,6 +2673,18 @@ static void apple_pmp_load_dt_cfg(struct apple_pmp_policy_cfg *cfg,
 		if (pair[1])
 			cfg->pkg_lp_ki_ppm = apple_pmp_q24_to_ppm(pair[1], 100000000ULL);
 	}
+	if (!of_property_read_u32_array(clpc_np, "apple,cpu-avg-pi-q24", pair, 2)) {
+		if (pair[0])
+			cfg->cpu_avg_kp_ppm = apple_pmp_q24_to_ppm(pair[0], 1000000ULL);
+		if (pair[1])
+			cfg->cpu_avg_ki_ppm = apple_pmp_q24_to_ppm(pair[1], 100000000ULL);
+	}
+	if (!of_property_read_u32_array(clpc_np, "apple,cpu-lowpeak-pi-q24", pair, 2)) {
+		if (pair[0])
+			cfg->cpu_lp_kp_ppm = apple_pmp_q24_to_ppm(pair[0], 1000000ULL);
+		if (pair[1])
+			cfg->cpu_lp_ki_ppm = apple_pmp_q24_to_ppm(pair[1], 100000000ULL);
+	}
 	if (!of_property_read_u32_array(clpc_np, "apple,pkg-power-spl", quad, 4) &&
 	    quad[1] > quad[0]) {
 		cfg->spl_t0_mw = (int)quad[0];
@@ -2685,22 +2697,24 @@ static void apple_pmp_load_dt_cfg(struct apple_pmp_policy_cfg *cfg,
 		cfg->high_e_low_mw = (int)pair[0];
 		cfg->high_e_high_mw = (int)pair[1];
 	}
-	if (!of_property_read_u32(clpc_np, "apple,cpu-rot-engage-mw", &val) && val >= 500)
-		cfg->rot_engage_mw = val;
-	if (!of_property_read_u32(clpc_np, "apple,cpu-rot-disengage-mw", &val) && val >= 500)
-		cfg->rot_disengage_mw = val;
-	if (!of_property_read_u32(clpc_np, "apple,cpu-rot-min-cores", &val) && val >= 1)
-		cfg->rot_min_cores = val;
+	if (!of_property_read_u32_array(clpc_np, "apple,cpu-rot-mw", quad, 3)) {
+		if (quad[0] >= 500)
+			cfg->rot_engage_mw = quad[0];
+		if (quad[1] >= 500)
+			cfg->rot_disengage_mw = quad[1];
+		if (quad[2] >= 1)
+			cfg->rot_min_cores = quad[2];
+	}
 	if (!of_property_read_u32(clpc_np, "apple,cpu-util-target-mw", &val) && val >= 2000)
 		cfg->util_target_mw = val;
-	if (!of_property_read_u32(clpc_np, "apple,perf-down-tc-ms", &val) && val >= 1)
+	if (!of_property_read_u32(clpc_np, "apple,cpu-perf-down-tc-ms", &val) && val >= 1)
 		cfg->perf_down_tc_ms = val;
-	if (!of_property_read_u32_array(clpc_np, "apple,mem-compute-ratio-ppm", pair, 2) &&
+	if (!of_property_read_u32_array(clpc_np, "apple,mem-compute-ratio-q16", pair, 2) &&
 	    pair[1] > pair[0]) {
-		cfg->mem_ratio_low_ppm = (int)pair[0];
-		cfg->mem_ratio_high_ppm = (int)pair[1];
+		cfg->mem_ratio_low_ppm = (int)((((u64)pair[0] * 1000000ULL) + 32768ULL) >> 16);
+		cfg->mem_ratio_high_ppm = (int)((((u64)pair[1] * 1000000ULL) + 32768ULL) >> 16);
 	}
-	if (!of_property_read_u32(clpc_np, "apple,fabric-mem-sep-max", &val))
+	if (!of_property_read_u32(clpc_np, "apple,fabric-mem-separation-max", &val))
 		cfg->fab_mem_sep_max = val;
 	of_node_put(clpc_np);
 }

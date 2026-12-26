@@ -6075,7 +6075,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 					    clpc->hw->gpu[APPLE_CLPC_SOC]);
 		u32 sep_max = clpc->hw->fab_mem_sep_max ?: APPLE_CLPC_FAB_MEM_SEP_MAX;
 
-		of_property_read_u32(dev->of_node, "apple,fabric-mem-sep-max", &sep_max);
+		of_property_read_u32(dev->of_node, "apple,fabric-mem-separation-max", &sep_max);
 		clpc->fab_mem_sep_max = sep_max;
 		clpc->dcs_cap_state = dcs_max ?: (hw_dcs ?: 5U);
 		clpc->soc_cap_state = hw_soc ?: 3U;
