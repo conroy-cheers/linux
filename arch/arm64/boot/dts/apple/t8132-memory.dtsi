@@ -16,6 +16,10 @@
 		reg-names = "voters", "rails";
 		#address-cells = <1>;
 		#size-cells = <0>;
+		#cooling-cells = <2>;
+		/* AppleT8132CLPC MemoryPowerMap (0xfffffe000779ed20): states 0..5 in uW. */
+		apple,dcs-power-microwatt = <1504000 3712000 5504000
+					     7160000 8488000 10048000>;
 		apple,pmp = <&pmp>;
 		status = "disabled";
 
@@ -73,6 +77,9 @@
 			/* Per-cluster CPM keep-alive registers (E-cluster, P-cluster). */
 			apple,cpg-keepalive-regs = /bits/ 64 <0x210e402f0 0x8
 							      0x211e402f0 0x8>;
+			/* Per-cluster CPM uncore perf-counter blocks (+0x4100..+0x42ff). */
+			apple,cpm-uncore-regs = /bits/ 64 <0x210e44100 0x200
+							   0x211e44100 0x200>;
 		};
 	};
 };

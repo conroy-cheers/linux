@@ -63,7 +63,7 @@
 };
 
 &ps_soc_dpe {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_ispsens0 {
