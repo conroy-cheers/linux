@@ -13,6 +13,37 @@
 struct device_node;
 struct device;
 
+struct apple_pmp_smc_budget {
+	u64 last_rx_ns;
+	u32 pkg_mw;
+	u32 smc_power_mw;
+	u32 voltreg_mw;
+	u32 dram_th1_mw;
+	u32 dram_th2_mw;
+	u32 dram_ce_mw;
+	u32 pwrmode_mw;
+	u32 hipmode_mw;
+	u32 camfloor_mw;
+	u32 util_mw;
+	u32 bg_mw;
+	bool valid;
+};
+
+struct apple_pmp_soc_energy {
+	u64 avd_ticks;
+	u64 aon_ticks;
+	u64 rest_ticks;
+	u64 timestamp_ns;
+};
+
+struct apple_pmp_clpc_telemetry {
+	u32 pkg_1s_mw;
+	u32 pkg_100ms_mw;
+	u32 cpu_1s_mw;
+	u32 cpu_100ms_mw;
+	u32 pkg_limit_mw;
+};
+
 #if IS_ENABLED(CONFIG_APPLE_PMP_REPORT)
 /* CPU memory-floor GPU demand input; no-op without an admitted owner. */
 void apple_pmp_floor_gpu_activity(bool busy);
@@ -32,6 +63,34 @@ int apple_pmp_report_wait_ready(struct device_node *entry, unsigned long timeout
 int apple_pmp_report_check_t6030_ack(const struct device_node *entry);
 int apple_pmp_report_fast_die_effort(const struct device_node *np,
 				     unsigned int lane, u8 *effort);
+/*
+ * Callback invoked in hard-IRQ context when the PMP updates the fast
+ * die-temperature effort (err == 0) or reports a firmware fault (err < 0).
+ */
+typedef void (*apple_pmp_fast_die_cb_t)(void *data, u8 effort, int err);
+int apple_pmp_report_fast_die_subscribe(const struct device_node *np,
+					unsigned int lane,
+					apple_pmp_fast_die_cb_t cb, void *data);
+void apple_pmp_report_fast_die_unsubscribe(const struct device_node *np,
+					   unsigned int lane,
+					   apple_pmp_fast_die_cb_t cb, void *data);
+int apple_pmp_report_lts_volt_cap(const struct device_node *np,
+				  unsigned int lane, u16 *cap_mv, bool *urgent);
+/*
+ * Callback invoked in hard-IRQ context when the PMP updates the LTS voltage
+ * cap (err == 0, cap_mv in mV) or reports a firmware fault (err < 0).
+ */
+typedef void (*apple_pmp_lts_vcap_cb_t)(void *data, u16 cap_mv, bool urgent, int err);
+int apple_pmp_report_lts_vcap_subscribe(const struct device_node *np,
+					unsigned int lane,
+					apple_pmp_lts_vcap_cb_t cb, void *data);
+void apple_pmp_report_lts_vcap_unsubscribe(const struct device_node *np,
+					   unsigned int lane,
+					   apple_pmp_lts_vcap_cb_t cb, void *data);
+int apple_pmp_report_read_smc_budget(struct apple_pmp_smc_budget *out);
+int apple_pmp_report_write_clpc_telemetry(const struct apple_pmp_clpc_telemetry *in);
+int apple_pmp_report_read_soc_energy(struct apple_pmp_soc_energy *out);
+int apple_pmp_report_read_pmu_effort(u32 *effort_ppm, u8 *flags);
 void apple_pmp_report_sleep(struct device *pmp, bool at_commit);
 void apple_pmp_report_wake(struct device *pmp, bool lost_power);
 void apple_pmp_report_mark_crashed(struct device *pmp);
@@ -163,6 +222,69 @@ static inline int apple_pmp_report_wait_ready(struct device_node *entry,
 
 static inline int apple_pmp_report_fast_die_effort(const struct device_node *np,
 						   unsigned int lane, u8 *effort)
+{
+	return -ENODEV;
+}
+
+typedef void (*apple_pmp_fast_die_cb_t)(void *data, u8 effort, int err);
+
+static inline int apple_pmp_report_fast_die_subscribe(const struct device_node *np,
+						      unsigned int lane,
+						      apple_pmp_fast_die_cb_t cb,
+						      void *data)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void apple_pmp_report_fast_die_unsubscribe(const struct device_node *np,
+							 unsigned int lane,
+							 apple_pmp_fast_die_cb_t cb,
+							 void *data)
+{
+}
+
+static inline int apple_pmp_report_lts_volt_cap(const struct device_node *np,
+						unsigned int lane, u16 *cap_mv,
+						bool *urgent)
+{
+	return -ENODEV;
+}
+
+typedef void (*apple_pmp_lts_vcap_cb_t)(void *data, u16 cap_mv, bool urgent, int err);
+
+static inline int apple_pmp_report_lts_vcap_subscribe(const struct device_node *np,
+						      unsigned int lane,
+						      apple_pmp_lts_vcap_cb_t cb,
+						      void *data)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void apple_pmp_report_lts_vcap_unsubscribe(const struct device_node *np,
+							 unsigned int lane,
+							 apple_pmp_lts_vcap_cb_t cb,
+							 void *data)
+{
+}
+
+static inline int apple_pmp_report_read_smc_budget(struct apple_pmp_smc_budget *out)
+{
+	return -ENODEV;
+}
+
+static inline int
+apple_pmp_report_write_clpc_telemetry(const struct apple_pmp_clpc_telemetry *in)
+{
+	return -ENODEV;
+}
+static inline int
+apple_pmp_report_read_soc_energy(struct apple_pmp_soc_energy *out)
+{
+	return -ENODEV;
+}
+
+static inline int
+apple_pmp_report_read_pmu_effort(u32 *effort_ppm, u8 *flags)
 {
 	return -ENODEV;
 }

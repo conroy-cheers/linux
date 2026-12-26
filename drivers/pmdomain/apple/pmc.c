@@ -161,6 +161,8 @@ struct apple_pmc {
 	struct dentry *debugfs;
 	/* Cooling state of the DCS limit: 0 is none, dcs_max holds DCS at 0. */
 	unsigned long dcs_state;
+	unsigned long dcs_cdev_state;
+	unsigned long dcs_clpc_state;
 	/* DCS state the AP's agent voted for before probe, kept without a limit. */
 	unsigned int ap_dcs_vote;
 	/* Highest DCS floor held by a floor domain; protected by @lock. */
@@ -665,7 +667,7 @@ static int apple_pmc_dcs_get_cur_state(struct thermal_cooling_device *cdev,
 {
 	struct apple_pmc *pmc = cdev->devdata;
 
-	*state = READ_ONCE(pmc->dcs_state);
+	*state = READ_ONCE(pmc->dcs_cdev_state);
 	return 0;
 }
 
@@ -716,11 +718,20 @@ static int apple_pmc_dcs_limit(struct apple_pmc *pmc, unsigned long state)
 	return ret;
 }
 
+static int apple_pmc_dcs_apply_locked(struct apple_pmc *pmc)
+{
+	unsigned long eff = max(pmc->dcs_cdev_state, pmc->dcs_clpc_state);
+
+	if (eff == pmc->dcs_state)
+		return 0;
+	return apple_pmc_dcs_limit(pmc, eff);
+}
+
 static int apple_pmc_dcs_set_cur_state(struct thermal_cooling_device *cdev,
 				       unsigned long state)
 {
 	struct apple_pmc *pmc = cdev->devdata;
-	unsigned long flags;
+	unsigned long flags, old_cdev;
 	bool limited;
 	int ret = 0;
 
@@ -728,8 +739,11 @@ static int apple_pmc_dcs_set_cur_state(struct thermal_cooling_device *cdev,
 		return -EINVAL;
 
 	raw_spin_lock_irqsave(&pmc->lock, flags);
-	if (state != pmc->dcs_state)
-		ret = apple_pmc_dcs_limit(pmc, state);
+	old_cdev = pmc->dcs_cdev_state;
+	WRITE_ONCE(pmc->dcs_cdev_state, state);
+	ret = apple_pmc_dcs_apply_locked(pmc);
+	if (ret)
+		WRITE_ONCE(pmc->dcs_cdev_state, old_cdev);
 	limited = pmc->dcs_state;
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
 
@@ -742,6 +756,57 @@ static int apple_pmc_dcs_set_cur_state(struct thermal_cooling_device *cdev,
 
 	return ret;
 }
+
+unsigned int apple_pmc_dcs_max_state(struct device *dev)
+{
+	struct apple_pmc *pmc = apple_pmc_from_dev(dev);
+
+	return pmc ? pmc->hw->dcs_max : 0;
+}
+EXPORT_SYMBOL_GPL(apple_pmc_dcs_max_state);
+
+/**
+ * apple_pmc_dcs_set_ceiling() - cap the DCS rail across all PMC agents
+ * @dev: the PMC device
+ * @max_state: maximum allowed DCS P-state (0..dcs_max); >= dcs_max releases cap
+ *
+ * Combines with any active thermal cooling device state on @pmc, taking the
+ * stricter ceiling. Uses apple_pmc_dcs_limit() so hardware agents (such as
+ * PMP agent 0) cannot exceed @max_state while throttled.
+ */
+int apple_pmc_dcs_set_ceiling(struct device *dev, unsigned int max_state)
+{
+	struct apple_pmc *pmc = apple_pmc_from_dev(dev);
+	unsigned long flags, old_clpc, want;
+	bool limited;
+	int ret;
+
+	if (!pmc)
+		return -ENODEV;
+	if (!pmc->hw->dcs_max)
+		return 0;
+
+	want = max_state >= pmc->hw->dcs_max ? 0 : pmc->hw->dcs_max - max_state;
+
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	old_clpc = pmc->dcs_clpc_state;
+	WRITE_ONCE(pmc->dcs_clpc_state, want);
+	ret = apple_pmc_dcs_apply_locked(pmc);
+	if (ret)
+		WRITE_ONCE(pmc->dcs_clpc_state, old_clpc);
+	limited = pmc->dcs_state;
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+
+	if (limited)
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &pmc->dcs_work,
+				   msecs_to_jiffies(APPLE_PMC_DCS_POLL_MS));
+	else
+		cancel_delayed_work(&pmc->dcs_work);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmc_dcs_set_ceiling);
 
 static int apple_pmc_dcs_get_requested_power(struct thermal_cooling_device *cdev,
 					     u32 *power)

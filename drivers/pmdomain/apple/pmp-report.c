@@ -11,12 +11,14 @@
 #include <clocksource/arm_arch_timer.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
+#include <linux/bitops.h>
 #include <linux/completion.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpuhotplug.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
@@ -45,6 +47,7 @@
 #include <linux/soc/apple/sleep.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
+#include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
@@ -77,6 +80,13 @@
  *	CPU cluster, one byte per lane; 0 if the SoC has none
  * @fast_die_lanes: number of lanes at @fast_die, at most 4
  * @fast_die_wide: read @fast_die with a 64-bit access instead of 32-bit
+ * @fast_die_entry: PTD entry index for @fast_die when PTD IRQ is supported
+ * @fast_die_irq_vec: PTD interrupt vector for @fast_die_entry (0 if unsupported)
+ * @lts_vcap: word holding the LTS voltage cap for each P-cluster lane; 0 if none
+ * @lts_vcap_lanes: number of lanes at @lts_vcap, at most 5
+ * @lts_vcap_entry: PTD entry index for @lts_vcap when PTD IRQ is supported
+ * @lts_vcap_irq_vec: PTD interrupt vector for @lts_vcap_entry (0 if unsupported)
+ * @ptd_irq_v1: true for ptd-driver-version >= 1 (4 entries/word, 8-bit slots)
  * @running_any: the PMP runs while any bit of the 64-bit status word is set,
  *	not only bit 0
  * @defer_requests: keep power state requests in memory until the PMP runs,
@@ -111,11 +121,27 @@ struct apple_pmp_report_offsets {
 	u32 status;
 	u32 fast_die;
 	u32 fast_die_lanes;
+	u32 fast_die_entry;
+	u32 fast_die_irq_vec;
+	u32 lts_vcap;
+	u32 lts_vcap_lanes;
+	u32 lts_vcap_entry;
+	u32 lts_vcap_irq_vec;
+	u32 smc_to_ppm_entry;
+	u32 smc_to_ppm_count;
+	u32 smc_to_ppm_irq_vec;
+	u32 ppm_to_smc_entry;
+	u32 ppm_to_smc_count;
+	u32 clpc_to_smc_entry;
+	u32 clpc_to_smc_count;
+	u32 pmu_to_clpc_entry; /* PMU-TO-CLPC (entry 474 = 0x1da) fast OCP/droop effort */
+	u32 soc_nrg_entry; /* AVD-NRG, SOC-AON-NRG, SOC-REST-NRG (3 consecutive entries) */
 	/* Update aperture of every entry (8 bytes each) and SOC-DEV-DVFS range. */
 	u32 update;
 	u32 dvfs_first, dvfs_count;
 	u64 sleep_keep;
 	bool fast_die_wide;
+	bool ptd_irq_v1;
 	bool running_any;
 	bool defer_requests;
 	bool starts_pmp;
@@ -140,6 +166,21 @@ struct pmp_floor_idle {
 	struct pmp_floor *f;
 };
 
+#define APPLE_PMP_FAST_DIE_MAX_LANES	4
+#define APPLE_PMP_SMC_PPM_MAX_SLOTS	7
+#define APPLE_PMP_PPM_SMC_MAX_SLOTS	5
+#define APPLE_PMP_CLPC_SMC_MAX_SLOTS	5
+
+struct apple_pmp_fast_die_sub {
+	apple_pmp_fast_die_cb_t cb;
+	void *data;
+};
+
+struct apple_pmp_lts_vcap_sub {
+	apple_pmp_lts_vcap_cb_t cb;
+	void *data;
+};
+
 struct apple_pmp_report {
 	struct device *dev;
 	struct apple_pmp_dram dram;
@@ -151,6 +192,7 @@ struct apple_pmp_report {
 	spinlock_t lock;
 	struct list_head list;
 	struct dentry *debugfs;
+	struct dentry *debugfs_ctl;
 	/* Set only for a report whose halted PMP this driver starts. */
 	struct apple_pmp_start *start;
 	/* Requests made through entries: bits requested on, all bits. */
@@ -191,6 +233,55 @@ struct apple_pmp_report {
 	resource_size_t reg_size;
 	/* Set when apple_pmp reports a firmware crash; SRAM status may stay stale. */
 	bool crashed;
+	/* Serializes RMW updates to shared PTD IRQ vector-select registers. */
+	spinlock_t ptd_vec_lock;
+	/* Optional PTD interrupt state for FAST-DIE-CE effort notifications. */
+	spinlock_t fast_die_lock;
+	int fast_die_irq;
+	bool fast_die_irq_enabled;
+	bool fast_die_irq_disabled;
+	bool fast_die_sleeping;
+	u64 fast_die_irq_count;
+	unsigned int fast_die_sub_count;
+	struct apple_pmp_fast_die_sub fast_die_subs[APPLE_PMP_FAST_DIE_MAX_LANES];
+	/* Optional PTD interrupt state for LTS-VOLT-CAP notifications. */
+	spinlock_t lts_vcap_lock;
+	int lts_vcap_irq;
+	bool lts_vcap_irq_enabled;
+	bool lts_vcap_irq_disabled;
+	bool lts_vcap_sleeping;
+	u64 lts_vcap_irq_count;
+	unsigned int lts_vcap_sub_count;
+	struct apple_pmp_lts_vcap_sub lts_vcap_subs[PMP_LTS_VCAP_MAX_LANES];
+	/* Optional PTD interrupt & budget state for SMC-TO-PPM / PPM-TO-SMC. */
+	spinlock_t smc_ppm_lock;
+	int smc_ppm_irq;
+	bool smc_ppm_irq_enabled;
+	bool smc_ppm_irq_disabled;
+	bool smc_ppm_sleeping;
+	u64 smc_ppm_irq_count;
+	u64 smc_ppm_rx_packets;
+	u64 smc_ppm_ack_count;
+	u64 smc_ppm_last_rx_ns;
+	u8 smc_ppm_last_seq;
+	u32 smc_ppm_pkg_mw;
+	u32 smc_ppm_smc_power_mw;
+	u32 smc_ppm_voltreg_mw;
+	u32 smc_ppm_dram_th1_mw;
+	u32 smc_ppm_dram_th2_mw;
+	u32 smc_ppm_dram_ce_mw;
+	u32 smc_ppm_pwrmode_mw;
+	u32 smc_ppm_hipmode_mw;
+	u32 smc_ppm_camfloor_mw;
+	u32 smc_ppm_util_mw;
+	u32 smc_ppm_bg_mw;
+	u32 smc_ppm_req_mask;
+	u16 smc_ppm_other_msg;
+	u32 smc_ppm_other_raw;
+	u64 smc_ppm_last_data[APPLE_PMP_SMC_PPM_MAX_SLOTS];
+	u64 smc_ppm_last_meta[APPLE_PMP_SMC_PPM_MAX_SLOTS];
+	u64 clpc_smc_tx_count;
+	u64 clpc_smc_last_words[3];
 };
 
 /* A crash or deep-sleep SRAM loss can leave READY and ACK words latched. */
@@ -481,6 +572,147 @@ static u32 apple_pmp_report_fast_die_word(const struct apple_pmp_report *rep)
 	return word;
 }
 
+static void apple_pmp_ptd_irq_program_vec(struct apple_pmp_report *rep,
+					  u32 entry, u32 vec)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	u32 off = apple_pmp_ptd_irq_vec_off(entry, offs->ptd_irq_v1);
+	unsigned long flags;
+	u32 val;
+
+	spin_lock_irqsave(&rep->ptd_vec_lock, flags);
+	val = readl(rep->base + off);
+	val = apple_pmp_ptd_irq_vec_value(val, entry, vec, offs->ptd_irq_v1);
+	writel(val, rep->base + off);
+	spin_unlock_irqrestore(&rep->ptd_vec_lock, flags);
+}
+
+static void apple_pmp_fast_die_irq_program_locked(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+
+	lockdep_assert_held(&rep->fast_die_lock);
+	apple_pmp_ptd_irq_program_vec(rep, offs->fast_die_entry,
+				      offs->fast_die_irq_vec);
+}
+
+static void apple_pmp_fast_die_irq_mask_locked(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+
+	lockdep_assert_held(&rep->fast_die_lock);
+	writel(apple_pmp_ptd_irq_bit(offs->fast_die_entry),
+	       rep->base + apple_pmp_ptd_irq_en_clr_off(offs->fast_die_entry));
+	rep->fast_die_irq_enabled = false;
+}
+
+static void apple_pmp_fast_die_irq_unmask_locked(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+
+	lockdep_assert_held(&rep->fast_die_lock);
+	apple_pmp_fast_die_irq_program_locked(rep);
+	writel(apple_pmp_ptd_irq_bit(offs->fast_die_entry),
+	       rep->base + apple_pmp_ptd_irq_en_set_off(offs->fast_die_entry));
+	rep->fast_die_irq_enabled = true;
+}
+
+static void apple_pmp_fast_die_dispatch_locked(struct apple_pmp_report *rep,
+					       u32 word, int err)
+{
+	unsigned int lane;
+
+	lockdep_assert_held(&rep->fast_die_lock);
+	for (lane = 0; lane < rep->offsets->fast_die_lanes; lane++) {
+		apple_pmp_fast_die_cb_t cb = rep->fast_die_subs[lane].cb;
+
+		if (cb)
+			cb(rep->fast_die_subs[lane].data,
+			   err ? 0 : (word >> (lane * BITS_PER_BYTE)) & 0xff,
+			   err);
+	}
+}
+
+/*
+ * Reading the fast-die PTD entry atomically clears its hardware interrupt
+ * pending bit. When PTD IRQs are active, serialize reads under fast_die_lock
+ * and dispatch subscribers if this read cleared a pending interrupt so callers
+ * (such as debugfs or initial sampling) can never swallow an effort update.
+ */
+static u32 apple_pmp_report_sample_fast_die(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	unsigned long flags;
+	bool pending;
+	u32 word;
+
+	if (rep->fast_die_irq <= 0)
+		return apple_pmp_report_fast_die_word(rep);
+
+	spin_lock_irqsave(&rep->fast_die_lock, flags);
+	pending = rep->fast_die_irq_enabled &&
+		  (readl(rep->base + apple_pmp_ptd_irq_status_off(offs->fast_die_entry)) &
+		   apple_pmp_ptd_irq_bit(offs->fast_die_entry));
+	word = apple_pmp_report_fast_die_word(rep);
+	if (pending && apple_pmp_report_running(rep)) {
+		rep->fast_die_irq_count++;
+		apple_pmp_fast_die_dispatch_locked(rep, word, 0);
+	}
+	spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+
+	return word;
+}
+
+static irqreturn_t apple_pmp_fast_die_isr(int irq, void *data)
+{
+	struct apple_pmp_report *rep = data;
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	u32 entry = offs->fast_die_entry;
+	u32 bit = apple_pmp_ptd_irq_bit(entry);
+	u32 st_off = apple_pmp_ptd_irq_status_off(entry);
+	unsigned long flags;
+	unsigned int tries;
+	u32 word = 0;
+
+	spin_lock_irqsave(&rep->fast_die_lock, flags);
+	if (!apple_pmp_report_fw_valid(rep)) {
+		disable_irq_nosync(irq);
+		rep->fast_die_irq_disabled = true;
+		spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+		return IRQ_HANDLED;
+	}
+
+	if (!(readl(rep->base + st_off) & bit)) {
+		spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+		return IRQ_NONE;
+	}
+
+	/*
+	 * Reading the PTD entry clears its level-high pending bit. Retry up to
+	 * three times if PMP publishes back-to-back updates; mask on a stuck
+	 * level bit to guarantee we can never enter an interrupt storm.
+	 */
+	for (tries = 0; tries < 3; tries++) {
+		word = apple_pmp_report_fast_die_word(rep);
+		if (!(readl(rep->base + st_off) & bit))
+			break;
+	}
+	if (unlikely(tries == 3)) {
+		apple_pmp_fast_die_irq_mask_locked(rep);
+		dev_err_ratelimited(rep->dev,
+				    "fast-die PTD IRQ pending bit stuck set; masked\n");
+		spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+		return IRQ_HANDLED;
+	}
+
+	rep->fast_die_irq_count++;
+	if (apple_pmp_report_running(rep))
+		apple_pmp_fast_die_dispatch_locked(rep, word, 0);
+	spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+
+	return IRQ_HANDLED;
+}
+
 static int apple_pmp_report_read_effort_lane(const struct apple_pmp_report *rep,
 					     unsigned int lane, u8 *effort)
 {
@@ -536,6 +768,942 @@ int apple_pmp_report_fast_die_effort(const struct device_node *np,
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_fast_die_effort);
 
+/**
+ * apple_pmp_report_fast_die_subscribe() - register for IRQ-driven fast-die updates
+ * @np: device tree node of the report region
+ * @lane: lane of the cluster in the fast die-temperature report
+ * @cb: callback invoked in hard-IRQ context on effort updates or firmware faults
+ * @data: opaque pointer passed to @cb
+ *
+ * Return: 0 on success, -EPROBE_DEFER if the region is not bound yet,
+ * -EOPNOTSUPP if the SoC/DT does not wire a fast-die PTD interrupt, -EINVAL if
+ * @lane or @cb is invalid, or -EBUSY if @lane already has a subscriber.
+ */
+int apple_pmp_report_fast_die_subscribe(const struct device_node *np,
+					unsigned int lane,
+					apple_pmp_fast_die_cb_t cb, void *data)
+{
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+	int ret = -EPROBE_DEFER;
+
+	if (!cb)
+		return -EINVAL;
+
+	rcu_read_lock();
+	rep = apple_pmp_report_find_rcu(np);
+	if (!rep)
+		goto out;
+	if (rep->fast_die_irq <= 0) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (lane >= rep->offsets->fast_die_lanes ||
+	    lane >= APPLE_PMP_FAST_DIE_MAX_LANES) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	spin_lock_irqsave(&rep->fast_die_lock, flags);
+	if (rep->fast_die_subs[lane].cb) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	rep->fast_die_subs[lane].cb = cb;
+	rep->fast_die_subs[lane].data = data;
+	rep->fast_die_sub_count++;
+	if (rep->fast_die_sub_count == 1 && !rep->fast_die_sleeping &&
+	    apple_pmp_report_fw_valid(rep))
+		apple_pmp_fast_die_irq_unmask_locked(rep);
+	ret = 0;
+unlock:
+	spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+out:
+	rcu_read_unlock();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_fast_die_subscribe);
+
+/**
+ * apple_pmp_report_fast_die_unsubscribe() - unregister a fast-die IRQ callback
+ * @np: device tree node of the report region
+ * @lane: lane previously registered with apple_pmp_report_fast_die_subscribe()
+ * @cb: callback pointer passed at subscribe time
+ * @data: opaque pointer passed at subscribe time
+ *
+ * Returns only after any in-flight invocation of @cb has completed.
+ */
+void apple_pmp_report_fast_die_unsubscribe(const struct device_node *np,
+					   unsigned int lane,
+					   apple_pmp_fast_die_cb_t cb, void *data)
+{
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+
+	rcu_read_lock();
+	rep = apple_pmp_report_find_rcu(np);
+	if (!rep || lane >= APPLE_PMP_FAST_DIE_MAX_LANES)
+		goto out;
+
+	spin_lock_irqsave(&rep->fast_die_lock, flags);
+	if (rep->fast_die_subs[lane].cb == cb &&
+	    rep->fast_die_subs[lane].data == data) {
+		rep->fast_die_subs[lane].cb = NULL;
+		rep->fast_die_subs[lane].data = NULL;
+		if (rep->fast_die_sub_count)
+			rep->fast_die_sub_count--;
+		if (!rep->fast_die_sub_count && rep->fast_die_irq > 0 &&
+		    apple_sleep_pmp_sram_ok())
+			apple_pmp_fast_die_irq_mask_locked(rep);
+	}
+	spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+out:
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_fast_die_unsubscribe);
+
+static u64 apple_pmp_report_lts_vcap_word(const struct apple_pmp_report *rep)
+{
+	return readq(rep->base + rep->offsets->lts_vcap);
+}
+
+static void apple_pmp_lts_vcap_irq_program_locked(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+
+	lockdep_assert_held(&rep->lts_vcap_lock);
+	apple_pmp_ptd_irq_program_vec(rep, offs->lts_vcap_entry,
+				      offs->lts_vcap_irq_vec);
+}
+
+static void apple_pmp_lts_vcap_irq_mask_locked(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+
+	lockdep_assert_held(&rep->lts_vcap_lock);
+	writel(apple_pmp_ptd_irq_bit(offs->lts_vcap_entry),
+	       rep->base + apple_pmp_ptd_irq_en_clr_off(offs->lts_vcap_entry));
+	rep->lts_vcap_irq_enabled = false;
+}
+
+static void apple_pmp_lts_vcap_irq_unmask_locked(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+
+	lockdep_assert_held(&rep->lts_vcap_lock);
+	apple_pmp_lts_vcap_irq_program_locked(rep);
+	writel(apple_pmp_ptd_irq_bit(offs->lts_vcap_entry),
+	       rep->base + apple_pmp_ptd_irq_en_set_off(offs->lts_vcap_entry));
+	rep->lts_vcap_irq_enabled = true;
+}
+
+static void apple_pmp_lts_vcap_dispatch_locked(struct apple_pmp_report *rep,
+					       u64 word, int err)
+{
+	unsigned int lane;
+
+	lockdep_assert_held(&rep->lts_vcap_lock);
+	for (lane = 0; lane < rep->offsets->lts_vcap_lanes; lane++) {
+		apple_pmp_lts_vcap_cb_t cb = rep->lts_vcap_subs[lane].cb;
+		u16 cap_mv = 0;
+		bool urgent = false;
+
+		if (!cb)
+			continue;
+		if (err) {
+			cb(rep->lts_vcap_subs[lane].data, 0, false, err);
+			continue;
+		}
+		if (apple_pmp_lts_vcap_decode(word, lane, &cap_mv, &urgent))
+			cb(rep->lts_vcap_subs[lane].data, cap_mv, urgent, 0);
+	}
+}
+
+/*
+ * Reading the LTS-VOLT-CAP PTD entry atomically clears its hardware interrupt
+ * pending bit. Serialize reads under lts_vcap_lock and dispatch subscribers if
+ * this read cleared a pending interrupt so callers cannot swallow an update.
+ */
+static u64 apple_pmp_report_sample_lts_vcap(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	unsigned long flags;
+	bool pending;
+	u64 word;
+
+	if (rep->lts_vcap_irq <= 0)
+		return apple_pmp_report_lts_vcap_word(rep);
+
+	spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+	pending = rep->lts_vcap_irq_enabled &&
+		  (readl(rep->base + apple_pmp_ptd_irq_status_off(offs->lts_vcap_entry)) &
+		   apple_pmp_ptd_irq_bit(offs->lts_vcap_entry));
+	word = apple_pmp_report_lts_vcap_word(rep);
+	if (pending && apple_pmp_report_running(rep)) {
+		rep->lts_vcap_irq_count++;
+		apple_pmp_lts_vcap_dispatch_locked(rep, word, 0);
+	}
+	spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+
+	return word;
+}
+
+static irqreturn_t apple_pmp_lts_vcap_isr(int irq, void *data)
+{
+	struct apple_pmp_report *rep = data;
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	u32 entry = offs->lts_vcap_entry;
+	u32 bit = apple_pmp_ptd_irq_bit(entry);
+	u32 st_off = apple_pmp_ptd_irq_status_off(entry);
+	unsigned long flags;
+	unsigned int tries;
+	u64 word = 0;
+
+	spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+	if (!apple_pmp_report_fw_valid(rep)) {
+		disable_irq_nosync(irq);
+		rep->lts_vcap_irq_disabled = true;
+		spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+		return IRQ_HANDLED;
+	}
+
+	if (!(readl(rep->base + st_off) & bit)) {
+		spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+		return IRQ_NONE;
+	}
+
+	for (tries = 0; tries < 3; tries++) {
+		word = apple_pmp_report_lts_vcap_word(rep);
+		if (!(readl(rep->base + st_off) & bit))
+			break;
+	}
+	if (unlikely(tries == 3)) {
+		apple_pmp_lts_vcap_irq_mask_locked(rep);
+		dev_err_ratelimited(rep->dev,
+				    "lts-volt-cap PTD IRQ pending bit stuck set; masked\n");
+		spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+		return IRQ_HANDLED;
+	}
+
+	rep->lts_vcap_irq_count++;
+	if (apple_pmp_report_running(rep))
+		apple_pmp_lts_vcap_dispatch_locked(rep, word, 0);
+	spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+
+	return IRQ_HANDLED;
+}
+
+/**
+ * apple_pmp_report_lts_volt_cap() - read the current LTS voltage cap of a P-cluster
+ * @np: device tree node of the report region
+ * @lane: P-cluster lane in the LTS-VOLT-CAP PTD entry
+ * @cap_mv: set to the voltage cap in millivolts on success
+ * @urgent: optional; set to the urgent/reason flag on success
+ *
+ * Return: 0 on success, -ENODATA if the PMP has not published a cap for @lane
+ * (raw code 0), -EPROBE_DEFER if the region is not bound yet, -EOPNOTSUPP if
+ * the SoC has no LTS-VOLT-CAP entry, -EINVAL if @lane is out of range, or
+ * -EAGAIN if the PMP is not running.
+ */
+int apple_pmp_report_lts_volt_cap(const struct device_node *np,
+				  unsigned int lane, u16 *cap_mv, bool *urgent)
+{
+	struct apple_pmp_report *rep;
+	int ret = -EPROBE_DEFER;
+
+	rcu_read_lock();
+	rep = apple_pmp_report_find_rcu(np);
+	if (rep) {
+		const struct apple_pmp_report_offsets *offs = rep->offsets;
+
+		if (!offs->lts_vcap) {
+			ret = -EOPNOTSUPP;
+		} else if (lane >= offs->lts_vcap_lanes ||
+			   lane >= PMP_LTS_VCAP_MAX_LANES) {
+			ret = -EINVAL;
+		} else if (!apple_pmp_report_running(rep)) {
+			ret = -EAGAIN;
+		} else {
+			u64 word = apple_pmp_report_sample_lts_vcap(rep);
+
+			if (!apple_pmp_report_fw_valid(rep))
+				ret = -EAGAIN;
+			else if (apple_pmp_lts_vcap_decode(word, lane, cap_mv, urgent))
+				ret = 0;
+			else
+				ret = -ENODATA;
+		}
+	}
+	rcu_read_unlock();
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_lts_volt_cap);
+
+/**
+ * apple_pmp_report_lts_vcap_subscribe() - register for IRQ-driven LTS voltage cap updates
+ * @np: device tree node of the report region
+ * @lane: P-cluster lane in the LTS-VOLT-CAP PTD entry
+ * @cb: callback invoked in hard-IRQ context on cap updates or firmware faults
+ * @data: opaque pointer passed to @cb
+ *
+ * Return: 0 on success, -EPROBE_DEFER if the region is not bound yet,
+ * -EOPNOTSUPP if the SoC/DT does not wire an lts-volt-cap PTD interrupt,
+ * -EINVAL if @lane or @cb is invalid, or -EBUSY if @lane already has a
+ * subscriber.
+ */
+int apple_pmp_report_lts_vcap_subscribe(const struct device_node *np,
+					unsigned int lane,
+					apple_pmp_lts_vcap_cb_t cb, void *data)
+{
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+	int ret = -EPROBE_DEFER;
+
+	if (!cb)
+		return -EINVAL;
+
+	rcu_read_lock();
+	rep = apple_pmp_report_find_rcu(np);
+	if (!rep)
+		goto out;
+	if (rep->lts_vcap_irq <= 0) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (lane >= rep->offsets->lts_vcap_lanes ||
+	    lane >= PMP_LTS_VCAP_MAX_LANES) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+	if (rep->lts_vcap_subs[lane].cb) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	rep->lts_vcap_subs[lane].cb = cb;
+	rep->lts_vcap_subs[lane].data = data;
+	rep->lts_vcap_sub_count++;
+	if (rep->lts_vcap_sub_count == 1 && !rep->lts_vcap_sleeping &&
+	    apple_pmp_report_fw_valid(rep))
+		apple_pmp_lts_vcap_irq_unmask_locked(rep);
+	ret = 0;
+unlock:
+	spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+out:
+	rcu_read_unlock();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_lts_vcap_subscribe);
+
+/**
+ * apple_pmp_report_lts_vcap_unsubscribe() - unregister an LTS-VOLT-CAP IRQ callback
+ * @np: device tree node of the report region
+ * @lane: lane previously registered with apple_pmp_report_lts_vcap_subscribe()
+ * @cb: callback pointer passed at subscribe time
+ * @data: opaque pointer passed at subscribe time
+ *
+ * Returns only after any in-flight invocation of @cb has completed.
+ */
+void apple_pmp_report_lts_vcap_unsubscribe(const struct device_node *np,
+					   unsigned int lane,
+					   apple_pmp_lts_vcap_cb_t cb, void *data)
+{
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+
+	rcu_read_lock();
+	rep = apple_pmp_report_find_rcu(np);
+	if (!rep || lane >= PMP_LTS_VCAP_MAX_LANES)
+		goto out;
+
+	spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+	if (rep->lts_vcap_subs[lane].cb == cb &&
+	    rep->lts_vcap_subs[lane].data == data) {
+		rep->lts_vcap_subs[lane].cb = NULL;
+		rep->lts_vcap_subs[lane].data = NULL;
+		if (rep->lts_vcap_sub_count)
+			rep->lts_vcap_sub_count--;
+		if (!rep->lts_vcap_sub_count && rep->lts_vcap_irq > 0 &&
+		    apple_sleep_pmp_sram_ok())
+			apple_pmp_lts_vcap_irq_mask_locked(rep);
+	}
+	spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+out:
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_lts_vcap_unsubscribe);
+
+static inline void apple_pmp_ptd_read128(void __iomem *addr, u64 *data, u64 *meta)
+{
+#ifdef CONFIG_ARM64
+	u64 d, m;
+
+	asm volatile("ldp %0, %1, [%2]" : "=r"(d), "=r"(m) : "r"(addr) : "memory");
+	dma_rmb();
+	*data = d;
+	*meta = m;
+#else
+	*data = readq(addr);
+	*meta = readq(addr + sizeof(u64));
+#endif
+}
+
+/* IEEE binary32 positive scalar watts -> milliwatts (max 200 W). */
+static bool apple_pmp_f32_to_mw(u32 bits, u32 *mw)
+{
+	unsigned int exp = (bits >> 23) & 0xff;
+	u64 val;
+
+	if ((bits >> 31) || exp > 135)
+		return false;
+	if (exp < 100) {
+		*mw = 0;
+		return true;
+	}
+	val = ((u64)(bits & 0x7fffffU) | 0x800000ULL) * 1000ULL;
+	val >>= 150 - exp;
+	if (val > 200000ULL)
+		return false;
+	*mw = (u32)val;
+	return true;
+}
+
+/* Positive milliwatts (clamped to 200 W) -> IEEE binary32 Watts. */
+static u32 apple_pmp_mw_to_f32(u32 mw)
+{
+	u64 q, mant;
+	int msb;
+	u32 exp;
+
+	if (!mw)
+		return 0;
+	if (mw > 200000U)
+		mw = 200000U;
+	q = div_u64(((u64)mw << 34) + 500ULL, 1000ULL);
+	msb = fls64(q) - 1;
+	exp = (u32)(msb + 93);
+	if (msb > 23) {
+		unsigned int shift = msb - 23;
+
+		mant = (q + BIT_ULL(shift - 1)) >> shift;
+		if (mant >= BIT_ULL(24)) {
+			mant >>= 1;
+			exp++;
+		}
+	} else {
+		mant = q << (23 - msb);
+	}
+	return (exp << 23) | ((u32)mant & 0x7fffffU);
+}
+
+static void apple_pmp_smc_ppm_irq_mask_locked(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+
+	lockdep_assert_held(&rep->smc_ppm_lock);
+	writel(apple_pmp_ptd_irq_bit(offs->smc_to_ppm_entry),
+	       rep->base + apple_pmp_ptd_irq_en_clr_off(offs->smc_to_ppm_entry));
+	rep->smc_ppm_irq_enabled = false;
+}
+
+static void apple_pmp_smc_ppm_irq_unmask_locked(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+
+	lockdep_assert_held(&rep->smc_ppm_lock);
+	apple_pmp_ptd_irq_program_vec(rep, offs->smc_to_ppm_entry,
+				      offs->smc_to_ppm_irq_vec);
+	writel(apple_pmp_ptd_irq_bit(offs->smc_to_ppm_entry),
+	       rep->base + apple_pmp_ptd_irq_en_set_off(offs->smc_to_ppm_entry));
+	rep->smc_ppm_irq_enabled = true;
+}
+
+/*
+ * Write PPM-TO-SMC entries in reverse order (payload slots down to 1, then
+ * slot 0 header last) so SMC sees the complete packet when slot 0 triggers its
+ * PTD interrupt, matching ApplePPMPmgrAdapter::writeOutboundPacket().
+ */
+static void apple_pmp_ppm_to_smc_write_locked(struct apple_pmp_report *rep,
+					      const u64 *words, unsigned int count)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	unsigned int i;
+
+	lockdep_assert_held(&rep->smc_ppm_lock);
+	if (!offs->ppm_to_smc_count || !offs->update || !apple_pmp_report_fw_valid(rep))
+		return;
+	if (count > offs->ppm_to_smc_count)
+		count = offs->ppm_to_smc_count;
+	for (i = count; i > 0; i--)
+		writeq(words[i - 1],
+		       rep->base + offs->update +
+		       (offs->ppm_to_smc_entry + i - 1) * sizeof(u64));
+}
+
+static void apple_pmp_smc_ppm_send_ack_locked(struct apple_pmp_report *rep, u8 seq)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	u64 words[APPLE_PMP_PPM_SMC_MAX_SLOTS] = {};
+	unsigned int cnt = min_t(unsigned int, offs->ppm_to_smc_count,
+				 APPLE_PMP_PPM_SMC_MAX_SLOTS);
+
+	if (cnt < 2)
+		return;
+	words[0] = (2ULL << 48) | 0x0000111000000000ULL | ((u64)(seq & 0xf) << 32);
+	apple_pmp_ppm_to_smc_write_locked(rep, words, cnt);
+	rep->smc_ppm_ack_count++;
+}
+
+static bool apple_pmp_smc_ppm_drain_locked(struct apple_pmp_report *rep,
+					   bool snapshot_all)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	unsigned int cnt = min_t(unsigned int, offs->smc_to_ppm_count,
+				 APPLE_PMP_SMC_PPM_MAX_SLOTS);
+	unsigned int i;
+	u64 data = 0, meta = 0;
+	u16 hdr_type;
+	u8 hdr_seq, ack_seq = 0;
+	bool got_payload = false;
+
+	lockdep_assert_held(&rep->smc_ppm_lock);
+	if (!cnt || !apple_pmp_report_fw_valid(rep))
+		return false;
+
+	memset(rep->smc_ppm_last_data, 0, sizeof(rep->smc_ppm_last_data));
+	memset(rep->smc_ppm_last_meta, 0, sizeof(rep->smc_ppm_last_meta));
+
+	apple_pmp_ptd_read128(rep->base + offs->smc_to_ppm_entry * 16, &data, &meta);
+	rep->smc_ppm_last_data[0] = data;
+	rep->smc_ppm_last_meta[0] = meta;
+
+	if (!(meta & BIT_ULL(1))) {
+		if (snapshot_all) {
+			for (i = 1; i < cnt; i++)
+				apple_pmp_ptd_read128(rep->base +
+						      (offs->smc_to_ppm_entry + i) * 16,
+						      &rep->smc_ppm_last_data[i],
+						      &rep->smc_ppm_last_meta[i]);
+		}
+		return false;
+	}
+
+	hdr_type = data >> 48;
+	hdr_seq = (data >> 32) & 0xf;
+	ack_seq = hdr_seq;
+
+	for (i = 1; i < cnt; i++) {
+		u16 msg_id;
+		u32 raw, mw;
+
+		apple_pmp_ptd_read128(rep->base + (offs->smc_to_ppm_entry + i) * 16,
+				      &data, &meta);
+		rep->smc_ppm_last_data[i] = data;
+		rep->smc_ppm_last_meta[i] = meta;
+		if (!(meta & BIT_ULL(1))) {
+			if (snapshot_all)
+				continue;
+			break;
+		}
+		msg_id = data >> 48;
+		if (!msg_id) {
+			if (snapshot_all)
+				continue;
+			break;
+		}
+		got_payload = true;
+		if ((data >> 32) & 0xf)
+			ack_seq = (data >> 32) & 0xf;
+		raw = (u32)data;
+
+		switch (msg_id) {
+		case 0x0c01:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_pkg_mw = mw;
+			break;
+		case 0x0c02:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_util_mw = mw;
+			break;
+		case 0x0c03:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_bg_mw = mw;
+			break;
+		case 0x0c06:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_smc_power_mw = mw;
+			break;
+		case 0x0c0f:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_camfloor_mw = mw;
+			break;
+		case 0x0c10:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_pwrmode_mw = mw;
+			break;
+		case 0x0c11:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_hipmode_mw = mw;
+			break;
+		case 0x0c1f:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_voltreg_mw = mw;
+			break;
+		case 0x0c2a:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_dram_th2_mw = mw;
+			break;
+		case 0x0c2b:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_dram_th1_mw = mw;
+			break;
+		case 0x0c2c:
+			if (apple_pmp_f32_to_mw(raw, &mw))
+				rep->smc_ppm_dram_ce_mw = mw;
+			break;
+		case 0x0c13:
+			rep->smc_ppm_req_mask |= 0x00080e83U;
+			break;
+		case 0x0c14 ... 0x0c1c:
+			rep->smc_ppm_req_mask |= BIT(msg_id - 0x0c14);
+			break;
+		case 0x0c29:
+			rep->smc_ppm_req_mask |= BIT(19);
+			break;
+		default:
+			rep->smc_ppm_other_msg = msg_id;
+			rep->smc_ppm_other_raw = raw;
+			break;
+		}
+	}
+
+	rep->smc_ppm_rx_packets++;
+	rep->smc_ppm_last_seq = ack_seq;
+	rep->smc_ppm_last_rx_ns = ktime_get_ns();
+
+	if (hdr_type == 1 || got_payload)
+		apple_pmp_smc_ppm_send_ack_locked(rep, ack_seq);
+
+	return true;
+}
+
+static irqreturn_t apple_pmp_smc_ppm_isr(int irq, void *data)
+{
+	struct apple_pmp_report *rep = data;
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	u32 entry = offs->smc_to_ppm_entry;
+	u32 bit = apple_pmp_ptd_irq_bit(entry);
+	u32 st_off = apple_pmp_ptd_irq_status_off(entry);
+	unsigned long flags;
+	unsigned int tries;
+
+	spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+	if (!apple_pmp_report_fw_valid(rep)) {
+		disable_irq_nosync(irq);
+		rep->smc_ppm_irq_disabled = true;
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		return IRQ_HANDLED;
+	}
+
+	if (!(readl(rep->base + st_off) & bit)) {
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		return IRQ_NONE;
+	}
+
+	for (tries = 0; tries < 3; tries++) {
+		apple_pmp_smc_ppm_drain_locked(rep, false);
+		if (!(readl(rep->base + st_off) & bit))
+			break;
+	}
+	if (unlikely(tries == 3)) {
+		apple_pmp_smc_ppm_irq_mask_locked(rep);
+		dev_err_ratelimited(rep->dev,
+				    "smc-to-ppm PTD IRQ pending bit stuck set; masked\n");
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		return IRQ_HANDLED;
+	}
+
+	rep->smc_ppm_irq_count++;
+	spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+	return IRQ_HANDLED;
+}
+
+int apple_pmp_report_read_smc_budget(struct apple_pmp_smc_budget *out)
+{
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+	int ret = -ENODEV;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
+		if (!rep->offsets->smc_to_ppm_count)
+			continue;
+		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+		out->last_rx_ns = rep->smc_ppm_last_rx_ns;
+		out->pkg_mw = rep->smc_ppm_pkg_mw;
+		out->smc_power_mw = rep->smc_ppm_smc_power_mw;
+		out->voltreg_mw = rep->smc_ppm_voltreg_mw;
+		out->dram_th1_mw = rep->smc_ppm_dram_th1_mw;
+		out->dram_th2_mw = rep->smc_ppm_dram_th2_mw;
+		out->dram_ce_mw = rep->smc_ppm_dram_ce_mw;
+		out->pwrmode_mw = rep->smc_ppm_pwrmode_mw;
+		out->hipmode_mw = rep->smc_ppm_hipmode_mw;
+		out->camfloor_mw = rep->smc_ppm_camfloor_mw;
+		out->util_mw = rep->smc_ppm_util_mw;
+		out->bg_mw = rep->smc_ppm_bg_mw;
+		out->valid = rep->smc_ppm_rx_packets > 0;
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		ret = 0;
+		break;
+	}
+	rcu_read_unlock();
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_read_smc_budget);
+
+/*
+ * Write CLPC-TO-SMC package/CPU power telemetry (3 slots of 32-bit IEEE
+ * binary32 Watts, matching AppleT8132CLPC clpc::CLPC::sampleMain()).
+ */
+int apple_pmp_report_write_clpc_telemetry(const struct apple_pmp_clpc_telemetry *in)
+{
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+	u64 words[3];
+	int ret = -ENODEV;
+
+	if (!in)
+		return -EINVAL;
+
+	words[0] = (u64)apple_pmp_mw_to_f32(in->pkg_1s_mw) |
+		   ((u64)apple_pmp_mw_to_f32(in->pkg_100ms_mw) << 32);
+	words[1] = (u64)apple_pmp_mw_to_f32(in->cpu_1s_mw) |
+		   ((u64)apple_pmp_mw_to_f32(in->cpu_100ms_mw) << 32);
+	words[2] = (u64)apple_pmp_mw_to_f32(in->pkg_limit_mw) << 32;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
+		const struct apple_pmp_report_offsets *offs = rep->offsets;
+		unsigned int i;
+
+		if (offs->clpc_to_smc_count < 3 || !offs->update)
+			continue;
+		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+		if (!rep->smc_ppm_sleeping && apple_pmp_report_fw_valid(rep)) {
+			for (i = 0; i < 3; i++) {
+				writeq(words[i],
+				       rep->base + offs->update +
+				       (offs->clpc_to_smc_entry + i) * sizeof(u64));
+				rep->clpc_smc_last_words[i] = words[i];
+			}
+			rep->clpc_smc_tx_count++;
+			ret = 0;
+		} else {
+			ret = -EAGAIN;
+		}
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		break;
+	}
+	rcu_read_unlock();
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_write_clpc_telemetry);
+
+/*
+ * Read PMP PTD hardware SoC energy accumulators: AVD-NRG (entry 452),
+ * SOC-AON-NRG (entry 453), and SOC-REST-NRG (entry 454). Read-only MMIO.
+ */
+int apple_pmp_report_read_soc_energy(struct apple_pmp_soc_energy *out)
+{
+	struct apple_pmp_report *rep;
+	int ret = -ENODEV;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
+		u32 base_entry = rep->offsets->soc_nrg_entry;
+		u64 meta;
+
+		if (!base_entry ||
+		    (u64)(base_entry + 3U) * 16ULL > rep->reg_size)
+			continue;
+		if (!apple_pmp_report_running(rep)) {
+			ret = -EAGAIN;
+			break;
+		}
+		apple_pmp_ptd_read128(rep->base + (u64)base_entry * 16ULL,
+				      &out->avd_ticks, &meta);
+		apple_pmp_ptd_read128(rep->base + (u64)(base_entry + 1U) * 16ULL,
+				      &out->aon_ticks, &meta);
+		apple_pmp_ptd_read128(rep->base + (u64)(base_entry + 2U) * 16ULL,
+				      &out->rest_ticks, &meta);
+		out->timestamp_ns = ktime_get_mono_fast_ns();
+		ret = 0;
+		break;
+	}
+	rcu_read_unlock();
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_read_soc_energy);
+
+static bool apple_pmp_report_effort_valid(const struct apple_pmp_report *rep);
+
+/*
+ * Read PMP PTD PMU-TO-CLPC (entry 474 = 0x1da) fast OCP/droop throttle word.
+ * Matches AppleT8132CLPC::samplePowerAndThermals:
+ *   throttle_q24 = (data >> 24) & 0xffffff00
+ *   allow_q24    = 0x1000000 - throttle_q24
+ *   flags        = data >> 56
+ */
+int apple_pmp_report_read_pmu_effort(u32 *effort_ppm, u8 *flags)
+{
+	struct apple_pmp_report *rep;
+	int ret = -ENODEV;
+
+	if (!effort_ppm)
+		return -EINVAL;
+	*effort_ppm = 1000000U;
+	if (flags)
+		*flags = 0;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
+		u32 entry = rep->offsets->pmu_to_clpc_entry;
+		u64 data = 0, meta = 0;
+		u32 throttle_q24, allow_q24;
+
+		if (!entry || (u64)(entry + 1U) * 16ULL > rep->reg_size)
+			continue;
+		if (!apple_pmp_report_running(rep) || !apple_pmp_report_effort_valid(rep)) {
+			ret = -EAGAIN;
+			break;
+		}
+		apple_pmp_ptd_read128(rep->base + (u64)entry * 16ULL, &data, &meta);
+		throttle_q24 = (u32)((data >> 24) & 0xffffff00ULL);
+		allow_q24 = throttle_q24 >= 0x1000000U ? 0U : (0x1000000U - throttle_q24);
+		*effort_ppm = (u32)(((u64)allow_q24 * 1000000ULL + 0x800000ULL) >> 24);
+		if (flags)
+			*flags = (u8)(data >> 56);
+		ret = 0;
+		break;
+	}
+	rcu_read_unlock();
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_read_pmu_effort);
+
+static ssize_t apple_pmp_report_ctl_write(struct file *file,
+					  const char __user *ubuf,
+					  size_t count, loff_t *ppos)
+{
+	struct apple_pmp_report *rep = file->private_data;
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	char buf[160];
+	char *p, *tok;
+	unsigned long flags;
+	ssize_t len;
+
+	if (!count || count >= sizeof(buf))
+		return -EINVAL;
+	len = simple_write_to_buffer(buf, sizeof(buf) - 1, ppos, ubuf, count);
+	if (len < 0)
+		return len;
+	buf[len] = '\0';
+	p = strim(buf);
+
+	tok = strsep(&p, " \t");
+	if (!tok)
+		return -EINVAL;
+
+	if (!strcmp(tok, "poll")) {
+		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+		apple_pmp_smc_ppm_drain_locked(rep, true);
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		return count;
+	}
+	if (!strcmp(tok, "ack")) {
+		unsigned int seq = 1;
+
+		if (p && kstrtouint(strim(p), 0, &seq))
+			return -EINVAL;
+		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+		apple_pmp_smc_ppm_send_ack_locked(rep, seq & 0xf);
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		return count;
+	}
+	if (!strcmp(tok, "ppm")) {
+		u64 words[APPLE_PMP_PPM_SMC_MAX_SLOTS] = {};
+		unsigned int n = 0;
+
+		while (p && n < APPLE_PMP_PPM_SMC_MAX_SLOTS) {
+			char *arg = strsep(&p, " \t");
+
+			if (!arg || !*arg)
+				continue;
+			if (kstrtou64(arg, 0, &words[n++]))
+				return -EINVAL;
+		}
+		if (!n)
+			return -EINVAL;
+		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+		apple_pmp_ppm_to_smc_write_locked(rep, words,
+						  min_t(unsigned int,
+							offs->ppm_to_smc_count,
+							APPLE_PMP_PPM_SMC_MAX_SLOTS));
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		return count;
+	}
+	if (!strcmp(tok, "clpc")) {
+		u64 words[APPLE_PMP_CLPC_SMC_MAX_SLOTS] = {};
+		unsigned int i, n = 0;
+
+		if (!offs->clpc_to_smc_count || !offs->update)
+			return -EOPNOTSUPP;
+		while (p && n < min_t(unsigned int, offs->clpc_to_smc_count,
+				      APPLE_PMP_CLPC_SMC_MAX_SLOTS)) {
+			char *arg = strsep(&p, " \t");
+
+			if (!arg || !*arg)
+				continue;
+			if (kstrtou64(arg, 0, &words[n++]))
+				return -EINVAL;
+		}
+		if (!n)
+			return -EINVAL;
+		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+		if (apple_pmp_report_fw_valid(rep)) {
+			for (i = 0; i < n; i++)
+				writeq(words[i],
+				       rep->base + offs->update +
+				       (offs->clpc_to_smc_entry + i) * sizeof(u64));
+		}
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		return count;
+	}
+
+	return -EINVAL;
+}
+
+static const struct file_operations apple_pmp_report_ctl_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = apple_pmp_report_ctl_write,
+	.llseek = noop_llseek,
+};
+
 static void apple_pmp_start_show(struct seq_file *s, struct apple_pmp_start *st);
 static void apple_pmp_start_stop(struct apple_pmp_start *st);
 static bool apple_pmp_start_holding_nonseed(const struct apple_pmp_start *st, u64 *seed);
@@ -564,19 +1732,123 @@ static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 	u32 effort;
 
 	seq_printf(s, "running: %u\n", running);
+	if (rep->fast_die_irq > 0) {
+		unsigned long flags;
+		bool enabled;
+		u64 count;
+
+		spin_lock_irqsave(&rep->fast_die_lock, flags);
+		enabled = rep->fast_die_irq_enabled;
+		count = rep->fast_die_irq_count;
+		spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+		seq_printf(s, "fast_die_irq: %d enabled: %u count: %llu\n",
+			   rep->fast_die_irq, enabled, count);
+	}
+	if (rep->lts_vcap_irq > 0) {
+		unsigned long flags;
+		bool enabled;
+		u64 count;
+
+		spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+		enabled = rep->lts_vcap_irq_enabled;
+		count = rep->lts_vcap_irq_count;
+		spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+		seq_printf(s, "lts_vcap_irq: %d enabled: %u count: %llu\n",
+			   rep->lts_vcap_irq, enabled, count);
+	}
+	if (offs->smc_to_ppm_count) {
+		unsigned long flags;
+		bool enabled;
+		u64 irq_cnt, rx_cnt, ack_cnt, last_ns, clpc_tx;
+		u64 last_d[APPLE_PMP_SMC_PPM_MAX_SLOTS], last_m[APPLE_PMP_SMC_PPM_MAX_SLOTS];
+		u64 clpc_w[3];
+		u32 pkg_mw, smc_mw, vreg_mw, d1_mw, d2_mw, pm_mw;
+		u32 util_mw, bg_mw, req_mask, other_raw;
+		u16 other_msg;
+		u8 seq;
+		unsigned int i, cnt = min_t(unsigned int, offs->smc_to_ppm_count,
+					    APPLE_PMP_SMC_PPM_MAX_SLOTS);
+
+		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+		enabled = rep->smc_ppm_irq_enabled;
+		irq_cnt = rep->smc_ppm_irq_count;
+		rx_cnt = rep->smc_ppm_rx_packets;
+		ack_cnt = rep->smc_ppm_ack_count;
+		last_ns = rep->smc_ppm_last_rx_ns;
+		seq = rep->smc_ppm_last_seq;
+		pkg_mw = rep->smc_ppm_pkg_mw;
+		smc_mw = rep->smc_ppm_smc_power_mw;
+		vreg_mw = rep->smc_ppm_voltreg_mw;
+		d1_mw = rep->smc_ppm_dram_th1_mw;
+		d2_mw = rep->smc_ppm_dram_th2_mw;
+		pm_mw = rep->smc_ppm_pwrmode_mw;
+		util_mw = rep->smc_ppm_util_mw;
+		bg_mw = rep->smc_ppm_bg_mw;
+		req_mask = rep->smc_ppm_req_mask;
+		other_msg = rep->smc_ppm_other_msg;
+		other_raw = rep->smc_ppm_other_raw;
+		clpc_tx = rep->clpc_smc_tx_count;
+		memcpy(clpc_w, rep->clpc_smc_last_words, sizeof(clpc_w));
+		memcpy(last_d, rep->smc_ppm_last_data, sizeof(last_d));
+		memcpy(last_m, rep->smc_ppm_last_meta, sizeof(last_m));
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+
+		seq_printf(s, "smc_ppm_irq: %d enabled: %u count: %llu rx: %llu ack: %llu seq: %u last_ns: %llu\n",
+			   rep->smc_ppm_irq, enabled, irq_cnt, rx_cnt, ack_cnt, seq, last_ns);
+		seq_printf(s, "smc_ppm_budgets_mw: pkg=%u smc_pwr=%u vreg=%u dram1=%u dram2=%u pwrmode=%u util=%u bg=%u req_mask=%#x other=%#06x:%#010x\n",
+			   pkg_mw, smc_mw, vreg_mw, d1_mw, d2_mw, pm_mw, util_mw, bg_mw,
+			   req_mask, other_msg, other_raw);
+		seq_printf(s, "clpc_smc_tx: %llu words: %#018llx %#018llx %#018llx\n",
+			   clpc_tx, clpc_w[0], clpc_w[1], clpc_w[2]);
+		for (i = 0; i < cnt; i++)
+			seq_printf(s, "smc_ppm_slot%u: data=%#018llx meta=%#018llx\n",
+				   i, last_d[i], last_m[i]);
+	}
 	if (rep->start)
 		apple_pmp_start_show(s, rep->start);
 	apple_pmp_effort_step(PMP_EFFORT_BEFORE_READ);
 	/* The start mutex may have blocked us since the status read. */
-	if (!running || !offs->fast_die || !apple_pmp_report_effort_valid(rep))
+	if (!running || !apple_pmp_report_effort_valid(rep))
 		return 0;
 
-	effort = apple_pmp_report_fast_die_word(rep);
-	if (!apple_pmp_report_effort_valid(rep))
-		return 0;
-	for (lane = 0; lane < offs->fast_die_lanes; lane++)
-		seq_printf(s, "lane%u: %u\n", lane,
-			   (effort >> (lane * BITS_PER_BYTE)) & 0xff);
+	if (offs->fast_die) {
+		effort = apple_pmp_report_sample_fast_die(rep);
+		if (!apple_pmp_report_effort_valid(rep))
+			return 0;
+		for (lane = 0; lane < offs->fast_die_lanes; lane++)
+			seq_printf(s, "lane%u: %u\n", lane,
+				   (effort >> (lane * BITS_PER_BYTE)) & 0xff);
+	}
+	if (offs->pmu_to_clpc_entry &&
+	    (u64)(offs->pmu_to_clpc_entry + 1U) * 16ULL <= rep->reg_size) {
+		u64 pmu_data = 0, pmu_meta = 0;
+		u32 throttle_q24, allow_q24, ppm;
+
+		apple_pmp_ptd_read128(rep->base + (u64)offs->pmu_to_clpc_entry * 16ULL,
+				      &pmu_data, &pmu_meta);
+		throttle_q24 = (u32)((pmu_data >> 24) & 0xffffff00ULL);
+		allow_q24 = throttle_q24 >= 0x1000000U ? 0U : (0x1000000U - throttle_q24);
+		ppm = (u32)(((u64)allow_q24 * 1000000ULL + 0x800000ULL) >> 24);
+		seq_printf(s, "pmu_to_clpc: data=%#018llx effort_ppm=%u flags=%#x\n",
+			   pmu_data, ppm, (u8)(pmu_data >> 56));
+	}
+
+	if (offs->lts_vcap) {
+		u64 lts_word = apple_pmp_report_sample_lts_vcap(rep);
+
+		if (!apple_pmp_report_effort_valid(rep))
+			return 0;
+		for (lane = 0; lane < offs->lts_vcap_lanes; lane++) {
+			u16 cap_mv = 0;
+			bool urgent = false;
+
+			if (apple_pmp_lts_vcap_decode(lts_word, lane, &cap_mv, &urgent))
+				seq_printf(s, "lts_vcap_lane%u_mv: %u urgent: %u\n",
+					   lane, cap_mv, urgent);
+			else
+				seq_printf(s, "lts_vcap_lane%u_mv: none\n", lane);
+		}
+	}
 
 	return 0;
 }
@@ -601,7 +1873,38 @@ static void apple_pmp_report_release(void *data)
 		mutex_unlock(&apple_pmp_reports_lock);
 	}
 	synchronize_rcu();
+	if (rep->fast_die_irq > 0) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&rep->fast_die_lock, flags);
+		if (apple_sleep_pmp_sram_ok())
+			apple_pmp_fast_die_irq_mask_locked(rep);
+		spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+		free_irq(rep->fast_die_irq, rep);
+		rep->fast_die_irq = 0;
+	}
+	if (rep->lts_vcap_irq > 0) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+		if (apple_sleep_pmp_sram_ok())
+			apple_pmp_lts_vcap_irq_mask_locked(rep);
+		spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+		free_irq(rep->lts_vcap_irq, rep);
+		rep->lts_vcap_irq = 0;
+	}
+	if (rep->smc_ppm_irq > 0) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+		if (apple_sleep_pmp_sram_ok())
+			apple_pmp_smc_ppm_irq_mask_locked(rep);
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		free_irq(rep->smc_ppm_irq, rep);
+		rep->smc_ppm_irq = 0;
+	}
 	/* The debugfs proxy drains active reads and rejects subsequent accesses. */
+	debugfs_remove(rep->debugfs_ctl);
 	debugfs_remove(rep->debugfs);
 }
 
@@ -784,6 +2087,14 @@ static void apple_pmp_report_ready_work(struct work_struct *work)
 	dev_info(rep->dev, "PMP running (status %#llx), requests %#llx\n",
 		 readq(rep->base + offs->status), want);
 	apple_pmp_report_t6050_boot(rep);
+	if (rep->smc_ppm_irq > 0 && apple_pmp_report_fw_valid(rep)) {
+		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+		if (!rep->smc_ppm_sleeping) {
+			apple_pmp_smc_ppm_irq_unmask_locked(rep);
+			apple_pmp_smc_ppm_drain_locked(rep, true);
+		}
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+	}
 }
 
 /* A report names its PMP where a SoC has more than one kind of link to it. */
@@ -819,6 +2130,24 @@ void apple_pmp_report_sleep(struct device *pmp, bool at_commit)
 
 		if (!apple_pmp_report_of(rep, pmp) || !apple_sleep_pmp_sram_ok())
 			continue;
+		if (rep->fast_die_irq > 0) {
+			spin_lock_irqsave(&rep->fast_die_lock, flags);
+			rep->fast_die_sleeping = true;
+			apple_pmp_fast_die_irq_mask_locked(rep);
+			spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+		}
+		if (rep->lts_vcap_irq > 0) {
+			spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+			rep->lts_vcap_sleeping = true;
+			apple_pmp_lts_vcap_irq_mask_locked(rep);
+			spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+		}
+		if (rep->smc_ppm_irq > 0) {
+			spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+			rep->smc_ppm_sleeping = true;
+			apple_pmp_smc_ppm_irq_mask_locked(rep);
+			spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		}
 		spin_lock_irqsave(&rep->lock, flags);
 		rep->sleep_request = readq(rep->base + offs->tgt_read);
 		withdrawn = rep->sleep_request & rep->known &
@@ -860,6 +2189,24 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 
 		if (!apple_pmp_report_of(rep, pmp) || !apple_sleep_pmp_sram_ok())
 			continue;
+		if (rep->fast_die_irq > 0) {
+			spin_lock_irqsave(&rep->fast_die_lock, flags);
+			rep->fast_die_sleeping = true;
+			apple_pmp_fast_die_irq_mask_locked(rep);
+			spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+		}
+		if (rep->lts_vcap_irq > 0) {
+			spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+			rep->lts_vcap_sleeping = true;
+			apple_pmp_lts_vcap_irq_mask_locked(rep);
+			spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+		}
+		if (rep->smc_ppm_irq > 0) {
+			spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+			rep->smc_ppm_sleeping = true;
+			apple_pmp_smc_ppm_irq_mask_locked(rep);
+			spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		}
 		spin_lock_irqsave(&rep->lock, flags);
 		val = lost_power ? rep->sleep_request : readq(rep->base + offs->tgt_read);
 		if (apple_pmp_start_holding_nonseed(rep->start, &seed)) {
@@ -884,6 +2231,67 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 				       (val & want) == want, 1000, 1000000))
 			dev_warn(rep->dev, "PMP did not acknowledge requests %#llx (ack %#llx)\n",
 				 want, val);
+
+		if (rep->fast_die_irq > 0) {
+			bool need_enable = false;
+
+			spin_lock_irqsave(&rep->fast_die_lock, flags);
+			rep->fast_die_sleeping = false;
+			if (rep->fast_die_sub_count && apple_pmp_report_fw_valid(rep)) {
+				if (rep->fast_die_irq_disabled) {
+					rep->fast_die_irq_disabled = false;
+					need_enable = true;
+				}
+				apple_pmp_fast_die_irq_unmask_locked(rep);
+				if (apple_pmp_report_running(rep)) {
+					u32 word = apple_pmp_report_fast_die_word(rep);
+
+					apple_pmp_fast_die_dispatch_locked(rep, word, 0);
+				}
+			}
+			spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+			if (need_enable)
+				enable_irq(rep->fast_die_irq);
+		}
+		if (rep->lts_vcap_irq > 0) {
+			bool need_enable = false;
+
+			spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+			rep->lts_vcap_sleeping = false;
+			if (rep->lts_vcap_sub_count && apple_pmp_report_fw_valid(rep)) {
+				if (rep->lts_vcap_irq_disabled) {
+					rep->lts_vcap_irq_disabled = false;
+					need_enable = true;
+				}
+				apple_pmp_lts_vcap_irq_unmask_locked(rep);
+				if (apple_pmp_report_running(rep)) {
+					u64 word = apple_pmp_report_lts_vcap_word(rep);
+
+					apple_pmp_lts_vcap_dispatch_locked(rep, word, 0);
+				}
+			}
+			spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+			if (need_enable)
+				enable_irq(rep->lts_vcap_irq);
+		}
+		if (rep->smc_ppm_irq > 0) {
+			bool need_enable = false;
+
+			spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+			rep->smc_ppm_sleeping = false;
+			if (apple_pmp_report_fw_valid(rep)) {
+				if (rep->smc_ppm_irq_disabled) {
+					rep->smc_ppm_irq_disabled = false;
+					need_enable = true;
+				}
+				apple_pmp_smc_ppm_irq_unmask_locked(rep);
+				if (apple_pmp_report_running(rep))
+					apple_pmp_smc_ppm_drain_locked(rep, false);
+			}
+			spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+			if (need_enable)
+				enable_irq(rep->smc_ppm_irq);
+		}
 	}
 	mutex_unlock(&apple_pmp_reports_lock);
 }
@@ -901,6 +2309,32 @@ static void apple_pmp_report_mark_crashed_list(struct list_head *reports,
 		if (!apple_pmp_report_of(rep, pmp))
 			continue;
 		WRITE_ONCE(rep->crashed, true);
+		if (rep->fast_die_irq > 0) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&rep->fast_die_lock, flags);
+			if (apple_sleep_pmp_sram_ok())
+				apple_pmp_fast_die_irq_mask_locked(rep);
+			apple_pmp_fast_die_dispatch_locked(rep, 0, -EAGAIN);
+			spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+		}
+		if (rep->lts_vcap_irq > 0) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+			if (apple_sleep_pmp_sram_ok())
+				apple_pmp_lts_vcap_irq_mask_locked(rep);
+			apple_pmp_lts_vcap_dispatch_locked(rep, 0, -EAGAIN);
+			spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+		}
+		if (rep->smc_ppm_irq > 0) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+			if (apple_sleep_pmp_sram_ok())
+				apple_pmp_smc_ppm_irq_mask_locked(rep);
+			spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		}
 	}
 	rcu_read_unlock();
 }
@@ -2148,6 +3582,27 @@ static void apple_pmp_report_shutdown(struct platform_device *pdev)
 {
 	struct apple_pmp_report *rep = platform_get_drvdata(pdev);
 
+	if (rep && rep->fast_die_irq > 0 && apple_sleep_pmp_sram_ok()) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&rep->fast_die_lock, flags);
+		apple_pmp_fast_die_irq_mask_locked(rep);
+		spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+	}
+	if (rep && rep->lts_vcap_irq > 0 && apple_sleep_pmp_sram_ok()) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+		apple_pmp_lts_vcap_irq_mask_locked(rep);
+		spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+	}
+	if (rep && rep->smc_ppm_irq > 0 && apple_sleep_pmp_sram_ok()) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+		apple_pmp_smc_ppm_irq_mask_locked(rep);
+		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+	}
 	if (rep && rep->floor)
 		pmp_floor_stop(rep->floor, "shutdown");
 }
@@ -2271,10 +3726,143 @@ apple_pmp_report_min_size(const struct apple_pmp_report_offsets *offs)
 	if (offs->fast_die)
 		end = max_t(resource_size_t, end,
 			    offs->fast_die + (offs->fast_die_wide ? sizeof(u64) : sizeof(u32)));
+	if (offs->lts_vcap)
+		end = max_t(resource_size_t, end, offs->lts_vcap + sizeof(u64));
+	if (offs->smc_to_ppm_count)
+		end = max_t(resource_size_t, end,
+			    (offs->smc_to_ppm_entry + offs->smc_to_ppm_count) * 16);
+	if (offs->ppm_to_smc_count && offs->update)
+		end = max_t(resource_size_t, end,
+			    offs->update +
+			    (offs->ppm_to_smc_entry + offs->ppm_to_smc_count) * sizeof(u64));
+	if (offs->clpc_to_smc_count && offs->update)
+		end = max_t(resource_size_t, end,
+			    offs->update +
+			    (offs->clpc_to_smc_entry + offs->clpc_to_smc_count) * sizeof(u64));
 	if (offs->dvfs_count && offs->update)
 		end = max_t(resource_size_t, end,
 			    offs->update + (offs->dvfs_first + offs->dvfs_count) * sizeof(u64));
 	return end;
+}
+
+static int apple_pmp_report_fast_die_irq_init(struct platform_device *pdev,
+					      struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	resource_size_t need;
+	unsigned long flags;
+	int irq, ret;
+
+	if (!offs->fast_die || !offs->fast_die_irq_vec ||
+	    offs->fast_die_lanes > APPLE_PMP_FAST_DIE_MAX_LANES)
+		return 0;
+
+	need = max_t(resource_size_t,
+		     apple_pmp_ptd_irq_en_clr_off(offs->fast_die_entry),
+		     apple_pmp_ptd_irq_vec_off(offs->fast_die_entry, offs->ptd_irq_v1)) +
+	       sizeof(u32);
+	if (rep->reg_size < need) {
+		dev_warn(rep->dev, "report region too small for fast-die PTD IRQ\n");
+		return 0;
+	}
+
+	irq = platform_get_irq_byname_optional(pdev, "fast-die");
+	if (irq == -ENXIO || irq == 0)
+		return 0;
+	if (irq < 0)
+		return irq;
+
+	spin_lock_irqsave(&rep->fast_die_lock, flags);
+	apple_pmp_fast_die_irq_mask_locked(rep);
+	apple_pmp_fast_die_irq_program_locked(rep);
+	spin_unlock_irqrestore(&rep->fast_die_lock, flags);
+
+	ret = request_irq(irq, apple_pmp_fast_die_isr, 0, "apple-pmp-fast-die", rep);
+	if (ret)
+		return dev_err_probe(rep->dev, ret, "failed to request fast-die IRQ %d\n", irq);
+
+	rep->fast_die_irq = irq;
+	return 0;
+}
+
+static int apple_pmp_report_lts_vcap_irq_init(struct platform_device *pdev,
+					      struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	resource_size_t need;
+	unsigned long flags;
+	int irq, ret;
+
+	if (!offs->lts_vcap || !offs->lts_vcap_irq_vec ||
+	    offs->lts_vcap_lanes > PMP_LTS_VCAP_MAX_LANES)
+		return 0;
+
+	need = max_t(resource_size_t,
+		     apple_pmp_ptd_irq_en_clr_off(offs->lts_vcap_entry),
+		     apple_pmp_ptd_irq_vec_off(offs->lts_vcap_entry, offs->ptd_irq_v1)) +
+	       sizeof(u32);
+	if (rep->reg_size < need) {
+		dev_warn(rep->dev, "report region too small for lts-volt-cap PTD IRQ\n");
+		return 0;
+	}
+
+	irq = platform_get_irq_byname_optional(pdev, "lts-volt-cap");
+	if (irq == -ENXIO || irq == 0)
+		return 0;
+	if (irq < 0)
+		return irq;
+
+	spin_lock_irqsave(&rep->lts_vcap_lock, flags);
+	apple_pmp_lts_vcap_irq_mask_locked(rep);
+	apple_pmp_lts_vcap_irq_program_locked(rep);
+	spin_unlock_irqrestore(&rep->lts_vcap_lock, flags);
+
+	ret = request_irq(irq, apple_pmp_lts_vcap_isr, 0, "apple-pmp-lts-vcap", rep);
+	if (ret)
+		return dev_err_probe(rep->dev, ret, "failed to request lts-volt-cap IRQ %d\n", irq);
+
+	rep->lts_vcap_irq = irq;
+	return 0;
+}
+
+static int apple_pmp_report_smc_ppm_irq_init(struct platform_device *pdev,
+					     struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	resource_size_t need;
+	unsigned long flags;
+	int irq, ret;
+
+	if (!offs->smc_to_ppm_count || !offs->smc_to_ppm_irq_vec)
+		return 0;
+
+	need = max_t(resource_size_t,
+		     apple_pmp_ptd_irq_en_clr_off(offs->smc_to_ppm_entry),
+		     apple_pmp_ptd_irq_vec_off(offs->smc_to_ppm_entry, offs->ptd_irq_v1)) +
+	       sizeof(u32);
+	if (rep->reg_size < need) {
+		dev_warn(rep->dev, "report region too small for smc-to-ppm PTD IRQ\n");
+		return 0;
+	}
+
+	irq = platform_get_irq_byname_optional(pdev, "smc-to-ppm");
+	if (irq == -ENXIO || irq == 0)
+		return 0;
+	if (irq < 0)
+		return irq;
+
+	spin_lock_irqsave(&rep->smc_ppm_lock, flags);
+	apple_pmp_smc_ppm_irq_mask_locked(rep);
+	apple_pmp_ptd_irq_program_vec(rep, offs->smc_to_ppm_entry,
+				      offs->smc_to_ppm_irq_vec);
+	spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+
+	ret = request_irq(irq, apple_pmp_smc_ppm_isr, 0, "apple-pmp-smc-ppm", rep);
+	if (ret)
+		return dev_err_probe(rep->dev, ret, "failed to request smc-to-ppm IRQ %d\n", irq);
+
+	rep->smc_ppm_irq = irq;
+	return 0;
 }
 
 static int apple_pmp_report_probe(struct platform_device *pdev)
@@ -2290,6 +3878,10 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	spin_lock_init(&rep->lock);
+	spin_lock_init(&rep->ptd_vec_lock);
+	spin_lock_init(&rep->fast_die_lock);
+	spin_lock_init(&rep->lts_vcap_lock);
+	spin_lock_init(&rep->smc_ppm_lock);
 	rep->dev = dev;
 	rep->offsets = of_device_get_match_data(dev);
 	if (!rep->offsets)
@@ -2367,6 +3959,18 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = apple_pmp_report_fast_die_irq_init(pdev, rep);
+	if (ret)
+		return ret;
+
+	ret = apple_pmp_report_lts_vcap_irq_init(pdev, rep);
+	if (ret)
+		return ret;
+
+	ret = apple_pmp_report_smc_ppm_irq_init(pdev, rep);
+	if (ret)
+		return ret;
+
 	if (rep->offsets == &apple_pmp_offsets_t600x) {
 		apple_pmp_agx_publish_report(rep);
 	} else {
@@ -2375,10 +3979,19 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 		mutex_unlock(&apple_pmp_reports_lock);
 	}
 
-	if (rep->offsets->fast_die || rep->start)
+	if (rep->offsets->fast_die || rep->offsets->lts_vcap ||
+	    rep->offsets->smc_to_ppm_count || rep->start)
 		rep->debugfs = debugfs_create_file(dev_name(dev), 0400,
 						   apple_pmp_report_debugfs, rep,
 						   &apple_pmp_report_status_fops);
+	if (rep->offsets->smc_to_ppm_count) {
+		char ctl_name[64];
+
+		snprintf(ctl_name, sizeof(ctl_name), "%s.ctl", dev_name(dev));
+		rep->debugfs_ctl = debugfs_create_file(ctl_name, 0200,
+						       apple_pmp_report_debugfs, rep,
+						       &apple_pmp_report_ctl_fops);
+	}
 
 	/* Publish the region before child power callbacks start looking it up. */
 	ret = of_platform_populate(np, NULL, NULL, dev);
@@ -2566,6 +4179,22 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.fast_die = PMP_FLOOR_READ(465),
 	.fast_die_lanes = 2,
 	.fast_die_wide = true,
+	.fast_die_entry = 465,
+	.fast_die_irq_vec = 12,
+	.lts_vcap = PMP_FLOOR_READ(475),
+	.lts_vcap_lanes = 1,
+	.lts_vcap_entry = 475,
+	.lts_vcap_irq_vec = 10,
+	.smc_to_ppm_entry = 467,
+	.smc_to_ppm_count = 7,
+	.smc_to_ppm_irq_vec = 13,
+	.ppm_to_smc_entry = 480,
+	.ppm_to_smc_count = 5,
+	.clpc_to_smc_entry = 485,
+	.clpc_to_smc_count = 5,
+	.pmu_to_clpc_entry = 474,
+	.soc_nrg_entry = 452,
+	.ptd_irq_v1 = true,
 	.running_any = true,
 	.defer_requests = true,
 	.clpc_memory_floor = true,

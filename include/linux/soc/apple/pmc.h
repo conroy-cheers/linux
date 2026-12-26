@@ -26,6 +26,8 @@ bool apple_pmc_voter_enabled(struct device *pmc, unsigned int agent,
 u32 apple_pmc_floor_read(struct device *pmc, unsigned int agent);
 int apple_pmc_floor_update(struct device *pmc, unsigned int agent, u32 mask,
 			   u32 value);
+unsigned int apple_pmc_dcs_max_state(struct device *pmc);
+int apple_pmc_dcs_set_ceiling(struct device *pmc, unsigned int max_state);
 /*
  * Clear, and later restore, the display pipe interface enables named by
  * @consumer's apple,pmc-interface (an apple,consumer-switched interface).
@@ -88,6 +90,17 @@ static inline u32 apple_pmc_floor_read(struct device *pmc, unsigned int agent)
 static inline int apple_pmc_floor_update(struct device *pmc,
 					 unsigned int agent, u32 mask,
 					 u32 value)
+{
+	return -ENODEV;
+}
+
+static inline unsigned int apple_pmc_dcs_max_state(struct device *pmc)
+{
+	return 0;
+}
+
+static inline int apple_pmc_dcs_set_ceiling(struct device *pmc,
+					    unsigned int max_state)
 {
 	return -ENODEV;
 }

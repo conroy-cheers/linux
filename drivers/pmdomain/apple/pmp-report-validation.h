@@ -31,6 +31,117 @@
 #define PMP_PTD_RANGE_ACK	11
 
 /*
+ * PTD interrupt controller register block inside the report MMIO aperture.
+ * Matches ApplePMGR's ApplePTD driver (_initPTDDriver, _setIrq, _enableIrq,
+ * _disableIrq, _irqStatus):
+ *   +0x18000: pending status bitmask (read-only; cleared by reading the entry)
+ *   +0x18100: interrupt enable bitmask (read-only)
+ *   +0x18200: interrupt enable-set (write-1-to-set)
+ *   +0x18300: interrupt enable-clear (write-1-to-clear)
+ *   +0x18400: per-entry interrupt vector select
+ */
+#define PMP_PTD_IRQ_STATUS_BASE		0x18000U
+#define PMP_PTD_IRQ_ENABLE_BASE		0x18100U
+#define PMP_PTD_IRQ_EN_SET_BASE		0x18200U
+#define PMP_PTD_IRQ_EN_CLR_BASE		0x18300U
+#define PMP_PTD_IRQ_VEC_BASE		0x18400U
+#define PMP_PTD_IRQ_VEC_MASK_V0		0x0fU
+#define PMP_PTD_IRQ_VEC_MASK_V1		0x1fU
+
+static inline u32 apple_pmp_ptd_irq_word_off(u32 entry)
+{
+	return (entry >> 5) * sizeof(u32);
+}
+
+static inline u32 apple_pmp_ptd_irq_bit(u32 entry)
+{
+	return BIT(entry & 31U);
+}
+
+static inline u32 apple_pmp_ptd_irq_status_off(u32 entry)
+{
+	return PMP_PTD_IRQ_STATUS_BASE + apple_pmp_ptd_irq_word_off(entry);
+}
+
+static inline u32 apple_pmp_ptd_irq_enable_off(u32 entry)
+{
+	return PMP_PTD_IRQ_ENABLE_BASE + apple_pmp_ptd_irq_word_off(entry);
+}
+
+static inline u32 apple_pmp_ptd_irq_en_set_off(u32 entry)
+{
+	return PMP_PTD_IRQ_EN_SET_BASE + apple_pmp_ptd_irq_word_off(entry);
+}
+
+static inline u32 apple_pmp_ptd_irq_en_clr_off(u32 entry)
+{
+	return PMP_PTD_IRQ_EN_CLR_BASE + apple_pmp_ptd_irq_word_off(entry);
+}
+
+static inline u32 apple_pmp_ptd_irq_vec_off(u32 entry, bool v1)
+{
+	u32 off = PMP_PTD_IRQ_VEC_BASE + (entry / 8U) * sizeof(u32);
+
+	if (v1 && ((entry / 4U) & 1U))
+		off += 0x200U;
+	return off;
+}
+
+static inline u32 apple_pmp_ptd_irq_vec_shift(u32 entry, bool v1)
+{
+	return v1 ? (entry % 4U) * 8U : (entry % 8U) * 4U;
+}
+
+static inline u32 apple_pmp_ptd_irq_vec_mask(bool v1)
+{
+	return v1 ? PMP_PTD_IRQ_VEC_MASK_V1 : PMP_PTD_IRQ_VEC_MASK_V0;
+}
+
+static inline u32 apple_pmp_ptd_irq_vec_value(u32 old_val, u32 entry,
+					      u32 vec, bool v1)
+{
+	u32 shift = apple_pmp_ptd_irq_vec_shift(entry, v1);
+	u32 mask = apple_pmp_ptd_irq_vec_mask(v1);
+
+	return (old_val & ~(mask << shift)) | ((vec & mask) << shift);
+}
+
+/*
+ * LTS-VOLT-CAP PTD entry format (AppleT8132CLPC handleDashboardInterrupt):
+ *   Each P-cluster lane occupies an 11-bit field in the 64-bit PTD word:
+ *     bits [7:0]  raw voltage code (0 = no-op; 1..255 => raw * 5 + 125 mV)
+ *     bit  [8]    urgent/reason flag
+ *     bits [10:9] reserved
+ */
+#define PMP_LTS_VCAP_LANE_BITS		11U
+#define PMP_LTS_VCAP_LANE_MASK		0x7ffU
+#define PMP_LTS_VCAP_RAW_MASK		0xffU
+#define PMP_LTS_VCAP_URGENT_BIT		BIT(8)
+#define PMP_LTS_VCAP_STEP_MV		5U
+#define PMP_LTS_VCAP_BASE_MV		125U
+#define PMP_LTS_VCAP_MAX_LANES		5U
+
+static inline bool apple_pmp_lts_vcap_decode(u64 word, unsigned int lane,
+					     u16 *cap_mv, bool *urgent)
+{
+	u32 field, raw;
+
+	if (lane >= PMP_LTS_VCAP_MAX_LANES)
+		return false;
+
+	field = (word >> (lane * PMP_LTS_VCAP_LANE_BITS)) & PMP_LTS_VCAP_LANE_MASK;
+	raw = field & PMP_LTS_VCAP_RAW_MASK;
+	if (!raw)
+		return false;
+
+	if (cap_mv)
+		*cap_mv = raw * PMP_LTS_VCAP_STEP_MV + PMP_LTS_VCAP_BASE_MV;
+	if (urgent)
+		*urgent = !!(field & PMP_LTS_VCAP_URGENT_BIT);
+	return true;
+}
+
+/*
  * The request word for a PMP that is starting: requests made through entries,
  * and every other bit as it was found.
  */
