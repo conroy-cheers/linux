@@ -41,6 +41,7 @@ extern "C" {
     fn asahi_g16_clpc_gpu_set_active(gpu: *mut c_void, active: bool);
     fn asahi_g16_clpc_gpu_set_busy(gpu: *mut c_void, permille: core::ffi::c_uint);
     fn asahi_g16_clpc_gpu_clear_busy(gpu: *mut c_void);
+    fn asahi_g16_clpc_gpu_set_power_mw(gpu: *mut c_void, power_mw: core::ffi::c_uint);
     fn asahi_g16_clpc_gpu_power_cap(gpu: *mut c_void) -> core::ffi::c_uint;
     fn asahi_g16_clpc_gpu_power_cap_level(
         gpu: *mut c_void,
@@ -235,6 +236,11 @@ impl Demand {
         unsafe { asahi_g16_clpc_gpu_clear_busy(self.0) };
     }
 
+    fn set_power_mw(&self, power_mw: u32) {
+        // SAFETY: the retained reference is live; NULL denotes no provider.
+        unsafe { asahi_g16_clpc_gpu_set_power_mw(self.0, power_mw as core::ffi::c_uint) };
+    }
+
     fn power_cap_mw(&self) -> u32 {
         // SAFETY: the retained reference is live; NULL denotes no provider.
         unsafe { asahi_g16_clpc_gpu_power_cap(self.0) }
@@ -309,6 +315,10 @@ pub(crate) struct Power {
     pub(crate) budget: u32,
     pub(crate) clpc_cap_mw: u32,
     pub(crate) clpc_cap_level: u32,
+    /// 5 ms closed-loop GPU mW ceiling (pstate * 100 in [100 .. top*100])
+    clpc_mw_eff_x100: u32,
+    clpc_mw_last_ns: u64,
+    clpc_mw_idle_since_ns: u64,
     sensor_error: Option<Error>,
     pub(crate) updates: u64,
     pub(crate) sensor_errors: u64,
@@ -357,6 +367,9 @@ impl Power {
             budget: pmp_initial,
             clpc_cap_mw: 0,
             clpc_cap_level: 0,
+            clpc_mw_eff_x100: TOP_DEFAULT * 100,
+            clpc_mw_last_ns: 0,
+            clpc_mw_idle_since_ns: 0,
             sensor_error: None,
             updates: 0,
             sensor_errors: 0,
@@ -461,6 +474,7 @@ impl Power {
             self.clpc.set_active(false);
         }
         self.clpc.clear_busy();
+        self.clpc.set_power_mw(0);
         self.cooling.clear_load();
     }
 
@@ -587,17 +601,21 @@ impl Firmware {
         let idle = self.engine.flights.is_empty();
         if idle && self.power.clpc_hold.expire(now) {
             self.power.clpc.set_active(false);
+            self.power.clpc.set_power_mw(0);
             self.power.clpc_busy.note_inactive(now);
         }
         if let Some(action) = self.power.clpc_busy.sample(now, !idle) {
             self.power.apply_clpc_busy(action);
         }
         let (limit, decision) = self.power.ceiling(now, idle);
+        let load_pct = self.power.utilization.current_load_pct(now, !idle);
+        let gpu_power_mw = self.live_gpu_power_mw(self.power.effective, load_pct, idle);
+        self.power.clpc.set_power_mw(gpu_power_mw);
+        let limit = self.apply_clpc_mw_cap(now, limit, gpu_power_mw, idle);
         let target = self
             .power
             .utilization
             .govern(now, limit, !self.engine.flights.is_empty());
-        let load_pct = self.power.utilization.current_load_pct(now, !idle);
         if decision {
             // Each decision goes to the debug log: under sustained heat the governor, budget and
             // backstop move several times a second. The info log gets only the edges: the
@@ -655,5 +673,87 @@ impl Firmware {
             .cooling
             .update_load(self.power.effective, load_pct, !idle);
         Ok(())
+    }
+
+    /// Live GPU power in mW for 12 ms CLPC package limiting: prefers the G16
+    /// 25G83 firmware's filtered power telemetry in `id::POWER` (0x5e4 fast /
+    /// 0x5e0 avg) and falls back to the T8132 DVFS V^2*f curve scaled by
+    /// utilization (auto-calibrated against SMC PP1b in apple-pmp-thermal).
+    fn live_gpu_power_mw(&self, pstate: u32, load_pct: u32, idle: bool) -> u32 {
+        if idle {
+            return 0;
+        }
+        if let Some(ref power_obj) = self.init.power {
+            if self.init.layout.object_size[initdata::id::POWER] == 0x670 {
+                if let Ok(fast) = power_obj.r32(0x5e4) {
+                    if (1..=35_000).contains(&fast) {
+                        return fast;
+                    }
+                }
+                if let Ok(avg) = power_obj.r32(0x5e0) {
+                    if (1..=35_000).contains(&avg) {
+                        return avg;
+                    }
+                }
+            }
+        }
+        const DVFS_MW: [u32; 10] = [0, 1150, 2240, 3360, 4500, 5910, 7310, 9060, 10140, 13000];
+        let peak = DVFS_MW[(pstate as usize).min(DVFS_MW.len() - 1)];
+        let est = (peak * load_pct.min(100) + 50) / 100;
+        est.max(50)
+    }
+
+    /// 5 ms closed-loop GPU mW cap enforcement against CLPC `clpc_cap_mw`:
+    /// steps the GPU ceiling down smoothly when live GPU power exceeds the
+    /// continuous mW budget from PackageLimiter/DynamicSplit or Low Power Mode,
+    /// and restores smoothly once power is below budget. Preserves integral
+    /// across brief (< 200 ms) inter-frame idle gaps to prevent sawtooth boost.
+    fn apply_clpc_mw_cap(&mut self, now: u64, limit: u32, gpu_power_mw: u32, idle: bool) -> u32 {
+        let cap_mw = self.power.clpc_cap_mw;
+        let max_x100 = self.power.top.max(1) * 100;
+        if cap_mw == 0 {
+            self.power.clpc_mw_eff_x100 = max_x100;
+            self.power.clpc_mw_last_ns = now;
+            self.power.clpc_mw_idle_since_ns = 0;
+            return limit;
+        }
+        if idle {
+            if self.power.clpc_mw_idle_since_ns == 0 {
+                self.power.clpc_mw_idle_since_ns = now;
+            } else if now.saturating_sub(self.power.clpc_mw_idle_since_ns) >= 200_000_000 {
+                self.power.clpc_mw_eff_x100 = max_x100;
+            }
+            self.power.clpc_mw_last_ns = now;
+            let mw_limit = (self.power.clpc_mw_eff_x100 / 100).clamp(1, self.power.top);
+            return limit.min(mw_limit);
+        }
+        self.power.clpc_mw_idle_since_ns = 0;
+        let dt_ms = if self.power.clpc_mw_last_ns != 0 && now > self.power.clpc_mw_last_ns {
+            ((now - self.power.clpc_mw_last_ns) / 1_000_000).min(100) as u32
+        } else {
+            5
+        };
+        if dt_ms < 4 {
+            let mw_limit = (self.power.clpc_mw_eff_x100 / 100).clamp(1, self.power.top);
+            return limit.min(mw_limit);
+        }
+        self.power.clpc_mw_last_ns = now;
+        let mut eff = self.power.clpc_mw_eff_x100.clamp(100, max_x100);
+        if gpu_power_mw > cap_mw {
+            let err = gpu_power_mw - cap_mw;
+            /* Fast proportional step down: ~0.04 pstate / (W * 10 ms) */
+            let dec = ((u64::from(err) * u64::from(dt_ms) * 4) / 10_000).clamp(1, 100) as u32;
+            eff = eff.saturating_sub(dec).max(100);
+        } else {
+            let release_mw = (cap_mw * 98) / 100;
+            if gpu_power_mw < release_mw {
+                let err = release_mw - gpu_power_mw;
+                let inc = ((u64::from(err) * u64::from(dt_ms) * 2) / 10_000).clamp(1, 50) as u32;
+                eff = (eff + inc).min(max_x100);
+            }
+        }
+        self.power.clpc_mw_eff_x100 = eff;
+        let mw_limit = (eff / 100).clamp(1, self.power.top);
+        limit.min(mw_limit)
     }
 }

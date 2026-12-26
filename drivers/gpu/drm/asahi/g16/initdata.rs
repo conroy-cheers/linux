@@ -22,6 +22,8 @@ pub(crate) struct InitData {
     pub(crate) abi: FwAbi,
     pub(crate) layout: &'static wire::Layout,
     pub(crate) globals: Option<Arc<FwObject>>,
+    /// Live firmware power telemetry block (`id::POWER`, 0x670 on 25G83).
+    pub(crate) power: Option<Arc<FwObject>>,
     /// Recovery/scheduler owner: root.FirmwareData, not the small Control.
     pub(crate) control: Option<Arc<FwObject>>,
     pub(crate) ready_control: Option<Arc<FwObject>>,
@@ -378,6 +380,7 @@ pub(crate) fn build(
             abi,
             layout,
             globals: Some(graph[id::GLOBALS].clone()),
+            power: Some(graph[id::POWER].clone()),
             control: Some(graph[id::FIRMWARE_DATA].clone()),
             ready_control: Some(graph[id::CONTROL].clone()),
             main: Some(graph[id::MAIN].clone()),
