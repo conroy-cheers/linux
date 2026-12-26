@@ -171,6 +171,7 @@
  * @waiting: the last sample found no running PMP
  * @warned: the fast limit has been reported unavailable
  * @per_cpu: the per-CPU deferrable timers sample while the limit is at @max
+ * @irq_driven: updates arrive via the PMP PTD interrupt instead of polling
  * @stopping: ->exit() is tearing the limit down; do not arm @poll again
  * @suspended: system sleep or ->offline() paused sampling; do not sample or
  *	arm @poll
@@ -196,6 +197,7 @@ struct apple_fast_die {
 	bool waiting;
 	bool warned;
 	bool per_cpu;
+	bool irq_driven;
 	bool stopping;
 	bool suspended;
 	unsigned int max;
@@ -208,6 +210,47 @@ struct apple_fast_die {
 	cpumask_var_t cpus;
 	unsigned int nr_states;
 	unsigned long power[] __counted_by(nr_states);
+};
+
+#define APPLE_LTS_VCAP_RETRY_MS		100
+#define APPLE_LTS_VCAP_RETRY_MAX_S	30
+
+/**
+ * struct apple_lts_vcap - PMP LTS-VOLT-CAP (silicon voltage cap) limit of one cluster
+ * @policy: policy of the cluster
+ * @report: PMP report region
+ * @lane: P-cluster lane in the LTS-VOLT-CAP PTD entry
+ * @lock: serialises IRQ updates and protects @cap_mv, @urgent, @limit, @stopping
+ * @cap_mv: last decoded voltage cap in mV (0 if none received yet)
+ * @urgent: last decoded urgent/reason flag
+ * @subscribed: true once registered with the PMP report PTD IRQ
+ * @stopping: ->exit() is tearing the limit down
+ * @limit: active frequency cap derived from @cap_mv, in kHz
+ * @max: frequency of the fastest state, in kHz
+ * @start: jiffies when setup started (bounds -EPROBE_DEFER retries)
+ * @work: updates @req to @limit in process context
+ * @retry_work: retries subscription if pmp-report probed after cpufreq
+ * @req: FREQ_QOS_MAX request enforcing @limit
+ * @nr_states: number of frequency-table entries
+ * @voltage_uv: per-OPP core voltage in microvolts (from opp-microvolt)
+ */
+struct apple_lts_vcap {
+	struct cpufreq_policy *policy;
+	struct device_node *report;
+	unsigned int lane;
+	spinlock_t lock;
+	u16 cap_mv;
+	bool urgent;
+	bool subscribed;
+	bool stopping;
+	unsigned int limit;
+	unsigned int max;
+	unsigned long start;
+	struct work_struct work;
+	struct delayed_work retry_work;
+	struct freq_qos_request req;
+	unsigned int nr_states;
+	unsigned long voltage_uv[] __counted_by(nr_states);
 };
 
 /**
@@ -265,6 +308,7 @@ struct apple_soc_cpufreq_info {
 struct apple_cpu_priv {
 	struct cpufreq_policy *policy;
 	struct apple_fast_die *fast_die;
+	struct apple_lts_vcap *lts_vcap;
 	struct device *cpu_dev;
 	void __iomem *reg_base;
 	struct cpumask opp_cpus;
@@ -295,10 +339,15 @@ struct apple_cpu_priv {
 	/* P-state requested while a transition was busy, or -1. */
 	int pending_pstate;
 	/*
-	 * Highest P-state, and its frequency, that the fast die-temperature
-	 * limit allows, the P-state the scheduler last asked for, and whether
-	 * waited-for requests own the cluster, see apple_soc_cpufreq_lazy_cap().
+	 * Effective highest P-state (and its frequency) allowed by the
+	 * firmware-driven caps (min of fast_die and lts_vcap), the P-state
+	 * the scheduler last asked for, and whether waited-for requests own
+	 * the cluster, see apple_soc_cpufreq_lazy_cap().
 	 */
+	unsigned int fast_die_cap_pstate;
+	unsigned int fast_die_cap_freq;
+	unsigned int lts_vcap_cap_pstate;
+	unsigned int lts_vcap_cap_freq;
 	unsigned int cap_pstate;
 	unsigned int cap_freq;
 	unsigned int asked_pstate;
@@ -1332,18 +1381,42 @@ static int apple_soc_cpufreq_lazy_reconcile(struct apple_cpu_priv *priv,
  *
  * Returns the P-state the cluster was moved to, or -1.
  */
-static int apple_soc_cpufreq_lazy_cap(struct apple_cpu_priv *priv,
-				      unsigned int cap, unsigned int freq)
+enum apple_cpufreq_cap_source {
+	APPLE_CAP_FAST_DIE,
+	APPLE_CAP_LTS_VCAP,
+};
+
+static int apple_soc_cpufreq_lazy_cap_source(struct apple_cpu_priv *priv,
+					     enum apple_cpufreq_cap_source source,
+					     unsigned int cap, unsigned int freq)
 {
 	unsigned long flags;
 	int moved;
 
 	raw_spin_lock_irqsave(&priv->lock, flags);
-	priv->cap_pstate = cap;
-	priv->cap_freq = freq;
+	if (source == APPLE_CAP_FAST_DIE) {
+		priv->fast_die_cap_pstate = cap;
+		priv->fast_die_cap_freq = freq;
+	} else {
+		priv->lts_vcap_cap_pstate = cap;
+		priv->lts_vcap_cap_freq = freq;
+	}
+	if (priv->fast_die_cap_pstate <= priv->lts_vcap_cap_pstate) {
+		priv->cap_pstate = priv->fast_die_cap_pstate;
+		priv->cap_freq = priv->fast_die_cap_freq;
+	} else {
+		priv->cap_pstate = priv->lts_vcap_cap_pstate;
+		priv->cap_freq = priv->lts_vcap_cap_freq;
+	}
 	moved = apple_soc_cpufreq_lazy_reconcile(priv, priv->asked_pstate);
 	raw_spin_unlock_irqrestore(&priv->lock, flags);
 	return moved;
+}
+
+static int apple_soc_cpufreq_lazy_cap(struct apple_cpu_priv *priv,
+				      unsigned int cap, unsigned int freq)
+{
+	return apple_soc_cpufreq_lazy_cap_source(priv, APPLE_CAP_FAST_DIE, cap, freq);
 }
 
 /*
@@ -1955,10 +2028,12 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 	 * come back as at boot. Jiffies don't count the sleep.
 	 */
 	if (fd && fd->report && pm_suspend_via_firmware()) {
-		spin_lock_bh(&fd->lock);
+		unsigned long flags;
+
+		spin_lock_irqsave(&fd->lock, flags);
 		fd->start = jiffies;
 		fd->warned = false;
-		spin_unlock_bh(&fd->lock);
+		spin_unlock_irqrestore(&fd->lock, flags);
 	}
 
 	if (priv->info->verify_transition) {
@@ -2203,8 +2278,16 @@ static ktime_t apple_fast_die_interval(const struct apple_fast_die *fd)
 /* Arm the non-deferrable timer if the limit needs it.  Call with @lock held. */
 static void apple_fast_die_arm(struct apple_fast_die *fd)
 {
-	if (fd->stopping || fd->suspended || fd->polling ||
-	    (fd->per_cpu && fd->limit >= fd->max))
+	bool need_poll;
+
+	if (fd->stopping || fd->suspended || fd->polling)
+		return;
+
+	if (fd->irq_driven)
+		need_poll = fd->waiting || !fd->limit;
+	else
+		need_poll = !fd->per_cpu || fd->limit < fd->max;
+	if (!need_poll)
 		return;
 
 	fd->polling = true;
@@ -2242,15 +2325,12 @@ static void apple_fast_die_cap(struct apple_fast_die *fd, unsigned int limit)
 	apple_soc_cpufreq_lazy_cap(priv, cap, freq);
 }
 
-/* Take a sample and queue an update if the limit changes.  Call with @lock held. */
-static void apple_fast_die_sample(struct apple_fast_die *fd)
+/* Apply one effort sample and queue an update if the limit changes. Call with @lock held. */
+static void apple_fast_die_apply(struct apple_fast_die *fd, u8 effort, int ret)
 {
 	struct apple_cpu_priv *priv = fd->policy->driver_data;
 	unsigned int limit;
-	u8 effort;
-	int ret;
 
-	ret = apple_pmp_report_fast_die_effort(fd->report, fd->lane, &effort);
 	if (!ret) {
 		limit = apple_fast_die_limit(fd, effort);
 		fd->waiting = false;
@@ -2282,11 +2362,35 @@ static void apple_fast_die_sample(struct apple_fast_die *fd)
 	}
 }
 
+/* Take a sample and queue an update if the limit changes.  Call with @lock held. */
+static void apple_fast_die_sample(struct apple_fast_die *fd)
+{
+	u8 effort = 0;
+	int ret;
+
+	ret = apple_pmp_report_fast_die_effort(fd->report, fd->lane, &effort);
+	apple_fast_die_apply(fd, effort, ret);
+}
+
+static void apple_fast_die_irq_cb(void *data, u8 effort, int err)
+{
+	struct apple_fast_die *fd = data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&fd->lock, flags);
+	if (!fd->stopping && !fd->suspended) {
+		apple_fast_die_apply(fd, effort, err);
+		apple_fast_die_arm(fd);
+	}
+	spin_unlock_irqrestore(&fd->lock, flags);
+}
+
 static void apple_fast_die_work(struct work_struct *work)
 {
 	struct apple_fast_die *fd = container_of(work, struct apple_fast_die, work);
 	struct apple_cpu_priv *priv = fd->policy->driver_data;
 	unsigned int limit = READ_ONCE(fd->limit);
+	unsigned long flags;
 	int ret;
 
 	ret = freq_qos_update_request(&fd->req, limit);
@@ -2300,43 +2404,46 @@ static void apple_fast_die_work(struct work_struct *work)
 		 * fd->lock across the limit read and cap update so a concurrent
 		 * lower sample cannot be overwritten by a stale high limit.
 		 */
-		spin_lock_bh(&fd->lock);
+		spin_lock_irqsave(&fd->lock, flags);
 		apple_fast_die_cap(fd, fd->limit);
-		spin_unlock_bh(&fd->lock);
+		spin_unlock_irqrestore(&fd->lock, flags);
 		return;
 	}
 
 	dev_warn_ratelimited(priv->cpu_dev,
 			     "failed to update the fast die-temperature limit: %d\n", ret);
 	/* Make the next sample queue the update again, and make sure it comes. */
-	spin_lock_bh(&fd->lock);
+	spin_lock_irqsave(&fd->lock, flags);
 	if (fd->limit == limit) {
 		fd->limit = 0;
 		apple_fast_die_arm(fd);
 	}
-	spin_unlock_bh(&fd->lock);
+	spin_unlock_irqrestore(&fd->lock, flags);
 }
 
 static enum hrtimer_restart apple_fast_die_poll(struct hrtimer *t)
 {
 	struct apple_fast_die *fd = container_of(t, struct apple_fast_die, poll);
 	enum hrtimer_restart restart = HRTIMER_NORESTART;
+	unsigned long flags;
+	bool need_poll;
 
-	spin_lock(&fd->lock);
+	spin_lock_irqsave(&fd->lock, flags);
 	if (fd->stopping || fd->suspended) {
 		fd->polling = false;
-		spin_unlock(&fd->lock);
+		spin_unlock_irqrestore(&fd->lock, flags);
 		return HRTIMER_NORESTART;
 	}
 	apple_fast_die_sample(fd);
-	if (!fd->stopping && !fd->suspended &&
-	    (!fd->per_cpu || fd->limit < fd->max)) {
+	need_poll = fd->irq_driven ? (fd->waiting || !fd->limit) :
+				     (!fd->per_cpu || fd->limit < fd->max);
+	if (!fd->stopping && !fd->suspended && need_poll) {
 		hrtimer_forward_now(t, apple_fast_die_interval(fd));
 		restart = HRTIMER_RESTART;
 	} else {
 		fd->polling = false;
 	}
-	spin_unlock(&fd->lock);
+	spin_unlock_irqrestore(&fd->lock, flags);
 
 	return restart;
 }
@@ -2372,12 +2479,16 @@ static void apple_fast_die_tick(struct timer_list *t)
 	 * The first busy CPU of the cluster to run in a polling window takes
 	 * the sample, unless the non-deferrable timer is sampling.
 	 */
-	if (claimed && spin_trylock(&fd->lock)) {
-		if (!fd->polling && !fd->stopping && !fd->suspended) {
-			apple_fast_die_sample(fd);
-			apple_fast_die_arm(fd);
+	if (claimed) {
+		unsigned long flags;
+
+		if (spin_trylock_irqsave(&fd->lock, flags)) {
+			if (!fd->polling && !fd->stopping && !fd->suspended) {
+				apple_fast_die_sample(fd);
+				apple_fast_die_arm(fd);
+			}
+			spin_unlock_irqrestore(&fd->lock, flags);
 		}
-		spin_unlock(&fd->lock);
 	}
 	if (claimed) {
 		next = now + step;
@@ -2521,22 +2632,54 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 
 	priv->fast_die = fd;
 
-	if (fd->per_cpu) {
-		for_each_cpu(cpu, fd->cpus) {
-			struct apple_fast_die_timer *ft =
-				per_cpu_ptr(&apple_fast_die_timers, cpu);
+	if (fd->report) {
+		bool want_per_cpu = fd->per_cpu;
 
-			timer_setup(&ft->timer, apple_fast_die_tick,
-				    TIMER_DEFERRABLE | TIMER_PINNED);
-			ft->fd = fd;
-			if (cpu_online(cpu))
-				apple_fast_die_cpu_online(cpu);
+		/*
+		 * Mark IRQ-driven before subscribing so an immediate level-high
+		 * interrupt on unmasking sees the final mode and does not arm
+		 * polling timers.
+		 */
+		fd->irq_driven = true;
+		fd->per_cpu = false;
+		if (!apple_pmp_report_fast_die_subscribe(fd->report, fd->lane,
+							 apple_fast_die_irq_cb, fd)) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&fd->lock, flags);
+			apple_fast_die_arm(fd);
+			spin_unlock_irqrestore(&fd->lock, flags);
+			dev_info(priv->cpu_dev,
+				 "fast die-temperature limit using PTD IRQ (lane %u)\n",
+				 fd->lane);
+			goto out_fast_die_ready;
 		}
+		fd->irq_driven = false;
+		fd->per_cpu = want_per_cpu;
 	}
 
-	spin_lock_bh(&fd->lock);
-	apple_fast_die_arm(fd);
-	spin_unlock_bh(&fd->lock);
+	{
+		unsigned long flags;
+
+		if (fd->per_cpu) {
+			for_each_cpu(cpu, fd->cpus) {
+				struct apple_fast_die_timer *ft =
+					per_cpu_ptr(&apple_fast_die_timers, cpu);
+
+				timer_setup(&ft->timer, apple_fast_die_tick,
+					    TIMER_DEFERRABLE | TIMER_PINNED);
+				ft->fd = fd;
+				if (cpu_online(cpu))
+					apple_fast_die_cpu_online(cpu);
+			}
+		}
+
+		spin_lock_irqsave(&fd->lock, flags);
+		apple_fast_die_arm(fd);
+		spin_unlock_irqrestore(&fd->lock, flags);
+	}
+
+out_fast_die_ready:
 
 	dev_dbg(priv->cpu_dev, "fast die-temperature limit set up, fallback %u kHz\n",
 		fd->fallback);
@@ -2558,13 +2701,15 @@ err_put:
  */
 static void apple_fast_die_suspend(struct apple_fast_die *fd)
 {
+	unsigned long flags;
+
 	if (!fd)
 		return;
 
-	spin_lock_bh(&fd->lock);
+	spin_lock_irqsave(&fd->lock, flags);
 	fd->suspended = true;
 	fd->polling = false;
-	spin_unlock_bh(&fd->lock);
+	spin_unlock_irqrestore(&fd->lock, flags);
 
 	hrtimer_cancel(&fd->poll);
 	if (cancel_work_sync(&fd->work)) {
@@ -2573,26 +2718,28 @@ static void apple_fast_die_suspend(struct apple_fast_die *fd)
 		 * suspend rollback) so a cancelled QoS update cannot leave
 		 * fd->limit ahead of fd->req.
 		 */
-		spin_lock_bh(&fd->lock);
+		spin_lock_irqsave(&fd->lock, flags);
 		fd->limit = 0;
-		spin_unlock_bh(&fd->lock);
+		spin_unlock_irqrestore(&fd->lock, flags);
 	}
 }
 
 /* Resume fast die-temperature sampling after sleep, offline or a failed suspend. */
 static void apple_fast_die_resume(struct apple_fast_die *fd)
 {
+	unsigned long flags;
+
 	if (!fd)
 		return;
 
-	spin_lock_bh(&fd->lock);
+	spin_lock_irqsave(&fd->lock, flags);
 	if (!fd->suspended) {
-		spin_unlock_bh(&fd->lock);
+		spin_unlock_irqrestore(&fd->lock, flags);
 		return;
 	}
 	fd->suspended = false;
 	apple_fast_die_arm(fd);
-	spin_unlock_bh(&fd->lock);
+	spin_unlock_irqrestore(&fd->lock, flags);
 }
 
 static void apple_fast_die_exit(struct apple_cpu_priv *priv)
@@ -2600,17 +2747,22 @@ static void apple_fast_die_exit(struct apple_cpu_priv *priv)
 	struct apple_fast_die *fd = priv->fast_die;
 	unsigned int cpu;
 
+	unsigned long flags;
+
 	if (!fd)
 		return;
 
 	/*
-	 * Keep the update work from arming the hrtimer again, stop the per-CPU
-	 * timers, which can arm it too, then the hrtimer, and then drain the
-	 * update any of them may have queued.
+	 * Keep the update work and IRQ callback from arming the hrtimer again,
+	 * unsubscribe the PTD IRQ (draining any in-flight ISR), stop the
+	 * per-CPU timers, then the hrtimer, and finally drain the update work.
 	 */
-	spin_lock_bh(&fd->lock);
+	spin_lock_irqsave(&fd->lock, flags);
 	fd->stopping = true;
-	spin_unlock_bh(&fd->lock);
+	spin_unlock_irqrestore(&fd->lock, flags);
+	if (fd->irq_driven)
+		apple_pmp_report_fast_die_unsubscribe(fd->report, fd->lane,
+						      apple_fast_die_irq_cb, fd);
 	if (fd->per_cpu) {
 		for_each_cpu(cpu, fd->cpus) {
 			struct apple_fast_die_timer *ft =
@@ -2628,6 +2780,275 @@ static void apple_fast_die_exit(struct apple_cpu_priv *priv)
 	of_node_put(fd->report);
 	free_cpumask_var(fd->cpus);
 	kfree(fd);
+}
+
+/*
+ * Fastest OPP whose core voltage is at most @cap_mv, or the slowest OPP.
+ * Matches Apple's clpc::cpu::DVFManager::setLTSVCap().
+ */
+static unsigned int apple_lts_vcap_limit(const struct apple_lts_vcap *lv,
+					 u16 cap_mv)
+{
+	unsigned long cap_uv = (unsigned long)cap_mv * 1000UL;
+	unsigned int i, limit = lv->policy->freq_table[0].frequency;
+
+	for (i = 0; i < lv->nr_states; i++)
+		if (lv->voltage_uv[i] <= cap_uv &&
+		    lv->policy->freq_table[i].frequency > limit)
+			limit = lv->policy->freq_table[i].frequency;
+
+	return limit;
+}
+
+static void apple_lts_vcap_cap(struct apple_lts_vcap *lv, unsigned int limit)
+{
+	struct cpufreq_policy *policy = lv->policy;
+	struct apple_cpu_priv *priv = policy->driver_data;
+	struct cpufreq_frequency_table *pos;
+	unsigned int cap = 0, freq = 0;
+
+	if (!priv->info->verify_transition)
+		return;
+
+	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+		if (pos->frequency <= limit && pos->driver_data > cap) {
+			cap = pos->driver_data;
+			freq = pos->frequency;
+		}
+	}
+	if (!freq)
+		return;
+
+	apple_soc_cpufreq_lazy_cap_source(priv, APPLE_CAP_LTS_VCAP, cap, freq);
+}
+
+static void apple_lts_vcap_apply_locked(struct apple_lts_vcap *lv,
+					u16 cap_mv, bool urgent)
+{
+	unsigned int limit = apple_lts_vcap_limit(lv, cap_mv);
+
+	lockdep_assert_held(&lv->lock);
+	lv->cap_mv = cap_mv;
+	lv->urgent = urgent;
+	if (limit != lv->limit) {
+		WRITE_ONCE(lv->limit, limit);
+		apple_lts_vcap_cap(lv, limit);
+		schedule_work(&lv->work);
+	}
+}
+
+static void apple_lts_vcap_irq_cb(void *data, u16 cap_mv, bool urgent, int err)
+{
+	struct apple_lts_vcap *lv = data;
+	struct apple_cpu_priv *priv = lv->policy->driver_data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&lv->lock, flags);
+	if (!lv->stopping) {
+		if (err < 0)
+			dev_warn_ratelimited(priv->cpu_dev,
+					     "LTS voltage cap PMP error (%d); keeping %u kHz limit\n",
+					     err, lv->limit);
+		else
+			apple_lts_vcap_apply_locked(lv, cap_mv, urgent);
+	}
+	spin_unlock_irqrestore(&lv->lock, flags);
+}
+
+static void apple_lts_vcap_work(struct work_struct *work)
+{
+	struct apple_lts_vcap *lv = container_of(work, struct apple_lts_vcap, work);
+	struct apple_cpu_priv *priv = lv->policy->driver_data;
+	unsigned int limit = READ_ONCE(lv->limit);
+	unsigned long flags;
+	int ret;
+
+	ret = freq_qos_update_request(&lv->req, limit);
+	if (ret >= 0) {
+		spin_lock_irqsave(&lv->lock, flags);
+		apple_lts_vcap_cap(lv, lv->limit);
+		spin_unlock_irqrestore(&lv->lock, flags);
+		return;
+	}
+
+	dev_warn_ratelimited(priv->cpu_dev,
+			     "failed to update LTS voltage cap limit: %d\n", ret);
+}
+
+static int apple_lts_vcap_try_subscribe(struct apple_lts_vcap *lv)
+{
+	struct apple_cpu_priv *priv = lv->policy->driver_data;
+	unsigned long flags;
+	u16 cap_mv = 0;
+	bool urgent = false;
+	int ret;
+
+	ret = apple_pmp_report_lts_volt_cap(lv->report, lv->lane, &cap_mv, &urgent);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	if (!ret) {
+		spin_lock_irqsave(&lv->lock, flags);
+		if (!lv->stopping)
+			apple_lts_vcap_apply_locked(lv, cap_mv, urgent);
+		spin_unlock_irqrestore(&lv->lock, flags);
+	}
+
+	ret = apple_pmp_report_lts_vcap_subscribe(lv->report, lv->lane,
+						  apple_lts_vcap_irq_cb, lv);
+	if (ret)
+		return ret;
+
+	lv->subscribed = true;
+	dev_info(priv->cpu_dev,
+		 "LTS voltage cap using PTD IRQ (lane %u, %u OPPs, %lu..%lu mV, initial %u mV -> %u kHz)\n",
+		 lv->lane, lv->nr_states,
+		 lv->voltage_uv[0] / 1000UL,
+		 lv->voltage_uv[lv->nr_states - 1] / 1000UL,
+		 lv->cap_mv, READ_ONCE(lv->limit));
+	return 0;
+}
+
+static void apple_lts_vcap_retry_work(struct work_struct *work)
+{
+	struct apple_lts_vcap *lv = container_of(to_delayed_work(work),
+						 struct apple_lts_vcap,
+						 retry_work);
+	struct apple_cpu_priv *priv = lv->policy->driver_data;
+	int ret;
+
+	if (READ_ONCE(lv->stopping))
+		return;
+
+	ret = apple_lts_vcap_try_subscribe(lv);
+	if (!ret)
+		return;
+	if (ret == -EPROBE_DEFER &&
+	    time_before(jiffies, lv->start + APPLE_LTS_VCAP_RETRY_MAX_S * HZ)) {
+		schedule_delayed_work(&lv->retry_work,
+				      msecs_to_jiffies(APPLE_LTS_VCAP_RETRY_MS));
+		return;
+	}
+
+	dev_warn(priv->cpu_dev,
+		 "LTS voltage cap PTD IRQ unavailable (%d)\n", ret);
+}
+
+static void apple_lts_vcap_exit(struct apple_cpu_priv *priv);
+
+static int apple_lts_vcap_init(struct cpufreq_policy *policy,
+			       struct device_node *cluster)
+{
+	struct apple_cpu_priv *priv = policy->driver_data;
+	struct of_phandle_args args;
+	struct apple_lts_vcap *lv;
+	unsigned int i, n = 0;
+	int ret;
+
+	ret = of_parse_phandle_with_fixed_args(cluster, "apple,lts-volt-cap",
+					       1, 0, &args);
+	if (ret == -ENOENT)
+		return 0;
+	if (ret) {
+		dev_warn(priv->cpu_dev, "invalid apple,lts-volt-cap (%d)\n", ret);
+		return 0;
+	}
+	if (!of_device_is_available(args.np)) {
+		of_node_put(args.np);
+		return 0;
+	}
+
+	while (policy->freq_table[n].frequency != CPUFREQ_TABLE_END)
+		n++;
+	if (!n) {
+		of_node_put(args.np);
+		return 0;
+	}
+
+	lv = kzalloc_flex(*lv, voltage_uv, n);
+	if (!lv) {
+		of_node_put(args.np);
+		return -ENOMEM;
+	}
+	lv->nr_states = n;
+
+	for (i = 0; i < n; i++) {
+		unsigned long rate = policy->freq_table[i].frequency * 1000UL + 999;
+		struct dev_pm_opp *opp = dev_pm_opp_find_freq_floor(priv->cpu_dev, &rate);
+
+		if (IS_ERR(opp)) {
+			kfree(lv);
+			of_node_put(args.np);
+			return 0;
+		}
+		lv->voltage_uv[i] = dev_pm_opp_get_voltage(opp);
+		dev_pm_opp_put(opp);
+		if (!lv->voltage_uv[i]) {
+			dev_info(priv->cpu_dev,
+				 "LTS voltage cap skipped: OPP table lacks opp-microvolt\n");
+			kfree(lv);
+			of_node_put(args.np);
+			return 0;
+		}
+	}
+
+	lv->policy = policy;
+	lv->report = args.np;
+	lv->lane = args.args[0];
+	spin_lock_init(&lv->lock);
+	INIT_WORK(&lv->work, apple_lts_vcap_work);
+	INIT_DELAYED_WORK(&lv->retry_work, apple_lts_vcap_retry_work);
+	lv->max = policy->freq_table[n - 1].frequency;
+	lv->limit = lv->max;
+	lv->start = jiffies;
+
+	ret = freq_qos_add_request(&policy->constraints, &lv->req, FREQ_QOS_MAX,
+				   lv->limit);
+	if (ret < 0) {
+		of_node_put(lv->report);
+		kfree(lv);
+		return ret;
+	}
+	apple_lts_vcap_cap(lv, lv->limit);
+	priv->lts_vcap = lv;
+
+	ret = apple_lts_vcap_try_subscribe(lv);
+	if (ret == -EPROBE_DEFER) {
+		schedule_delayed_work(&lv->retry_work,
+				      msecs_to_jiffies(APPLE_LTS_VCAP_RETRY_MS));
+	} else if (ret) {
+		dev_warn(priv->cpu_dev,
+			 "LTS voltage cap PTD IRQ unavailable (%d)\n", ret);
+		apple_lts_vcap_exit(priv);
+	}
+
+	return 0;
+}
+
+static void apple_lts_vcap_exit(struct apple_cpu_priv *priv)
+{
+	struct apple_lts_vcap *lv = priv->lts_vcap;
+	unsigned long flags;
+
+	if (!lv)
+		return;
+
+	spin_lock_irqsave(&lv->lock, flags);
+	WRITE_ONCE(lv->stopping, true);
+	spin_unlock_irqrestore(&lv->lock, flags);
+
+	cancel_delayed_work_sync(&lv->retry_work);
+	if (lv->subscribed)
+		apple_pmp_report_lts_vcap_unsubscribe(lv->report, lv->lane,
+						      apple_lts_vcap_irq_cb, lv);
+	cancel_work_sync(&lv->work);
+	freq_qos_remove_request(&lv->req);
+	if (priv->info->verify_transition)
+		apple_soc_cpufreq_lazy_cap_source(priv, APPLE_CAP_LTS_VCAP,
+						  priv->info->max_pstate, 0);
+
+	priv->lts_vcap = NULL;
+	of_node_put(lv->report);
+	kfree(lv);
 }
 
 /*
@@ -2840,6 +3261,8 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	hrtimer_setup(&priv->verify_timer, apple_soc_cpufreq_verify, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_HARD);
 	priv->pending_pstate = -1;
+	priv->fast_die_cap_pstate = info->max_pstate;
+	priv->lts_vcap_cap_pstate = info->max_pstate;
 	priv->cap_pstate = info->max_pstate;
 	priv->waited = true;
 	policy->driver_data = priv;
@@ -2859,6 +3282,12 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	ret = apple_fast_die_init(policy, cluster);
 	if (ret) {
 		dev_err(cpu_dev, "failed to set up the fast die-temperature limit: %d\n", ret);
+		goto out_clear_policy;
+	}
+	ret = apple_lts_vcap_init(policy, cluster);
+	if (ret) {
+		dev_err(cpu_dev, "failed to set up the LTS voltage cap: %d\n", ret);
+		apple_fast_die_exit(priv);
 		goto out_clear_policy;
 	}
 	of_node_put(cluster);
@@ -2920,6 +3349,7 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 	if (priv->park_next)
 		apple_soc_cpufreq_park_withdraw(priv);
 	/* Drain firmware-limit updates before releasing the OPP tables. */
+	apple_lts_vcap_exit(priv);
 	apple_fast_die_exit(priv);
 
 	if (freq_qos_request_active(&priv->unmanaged_cap))
