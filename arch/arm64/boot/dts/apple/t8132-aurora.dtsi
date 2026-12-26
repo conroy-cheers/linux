@@ -418,7 +418,57 @@
 		reg = <0x2 0x11e20000 0 0x1000>;
 		#performance-domain-cells = <0>;
 		apple,fast-die-effort = <&pmp_report 1>;
+		apple,lts-volt-cap = <&pmp_report 0>;
 		status = "disabled";
+	};
+
+	/*
+	 * Hardware 64-bit CPU/cluster energy accumulators (25 pJ/tick):
+	 * ECPU0..5 (+0x9000), ECPM (+0x8000), PCPU0..3 (+0x9000), PCPM (+0x8000).
+	 */
+	cpu_energy: power-monitor@210059000 {
+		compatible = "apple,t8132-acc-energy", "apple,acc-energy";
+		reg = <0x2 0x10059000 0x0 0x10>,
+		      <0x2 0x10159000 0x0 0x10>,
+		      <0x2 0x10259000 0x0 0x10>,
+		      <0x2 0x10359000 0x0 0x10>,
+		      <0x2 0x10459000 0x0 0x10>,
+		      <0x2 0x10559000 0x0 0x10>,
+		      <0x2 0x10e48000 0x0 0x10>,
+		      <0x2 0x11059000 0x0 0x10>,
+		      <0x2 0x11159000 0x0 0x10>,
+		      <0x2 0x11259000 0x0 0x10>,
+		      <0x2 0x11359000 0x0 0x10>,
+		      <0x2 0x11e48000 0x0 0x10>;
+		apple,energy-cluster-map = <0 0>, <0 0>, <0 0>, <0 0>, <0 0>, <0 0>, <0 1>,
+					   <1 2>, <1 2>, <1 2>, <1 2>, <1 3>;
+		apple,picojoules-per-tick = <25>;
+	};
+
+	/*
+	 * Always-on PMGR SOC_DPE hardware energy accumulators (4 pJ/tick,
+	 * T8132 ADT /arm-io/pmgr hw-dpe-reg[3..10] @ 0x380208000):
+	 * ISP (+0x200), DISPEXT (+0x208), AVE (+0x2f08), MSR (+0x3308),
+	 * AMCC (+0x3708), DCS (+0x3b08), DRAM (+0x3f08), DISP (+0x4308),
+	 * paired with PMGR PS_SOC_DPE (0x380700178).
+	 */
+	soc_dpe: power-monitor@380208000 {
+		compatible = "apple,t8132-soc-dpe";
+		reg = <0x3 0x80208000 0x0 0x8000>,
+		      <0x3 0x80700178 0x0 0x4>;
+		apple,picojoules-per-tick = <4>;
+	};
+
+	/*
+	 * Power-gated ANE hardware DPE energy accumulator (64 fJ/tick,
+	 * T8132 ADT /arm-io/pmgr hw-dpe-reg record 2) paired with always-on
+	 * PMGR PS_ANE_SYS (0x380700570) so CLPC only reads while ANE_SYS is active.
+	 */
+	ane_dpe: power-monitor@5019780e0 {
+		compatible = "apple,t8132-ane-dpe";
+		reg = <0x5 0x019780e0 0x0 0x8>,
+		      <0x3 0x80700570 0x0 0x4>;
+		apple,femtojoules-per-tick = <64>;
 	};
 
 	/*
@@ -873,6 +923,11 @@
 	pmp_report: pmp-report@3803c0000 {
 		compatible = "apple,t8132-pmp-v2-report";
 		reg = <0x3 0x803c0000 0x0 0x20000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 894 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 892 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 895 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "fast-die", "lts-volt-cap", "smc-to-ppm";
 		power-domains = <&ps_pms_sram>;
 		#address-cells = <1>;
 		#size-cells = <0>;

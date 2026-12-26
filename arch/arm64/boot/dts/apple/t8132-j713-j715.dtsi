@@ -546,6 +546,24 @@
 	apple,low-power-gpu-cap;
 	/* Tell the SMC when the low-power platform profile is on. */
 	apple,low-power-smc-notice;
+	apple,energy-monitor = <&cpu_energy>;
+	apple,soc-dpe = <&soc_dpe>;
+	apple,ane-dpe = <&ane_dpe>;
+};
+
+/*
+ * Abbey PMU firmware mailbox (J713 ADT /arm-io/nub-spmi0/pmu-main:
+ * fw-mcom-address = 0x2b60, fw-host-irq-address = 0x2b08,
+ * fw-mcom-int-index = 1 -> interrupts[1] = 62).
+ */
+&pmic1 {
+	pmu_fw: pmu-firmware {
+		compatible = "apple,abbey-pmu-fw", "apple,pmu-fw";
+		interrupt-parent = <&nub_spmi>;
+		interrupts = <62 IRQ_TYPE_EDGE_RISING>;
+		apple,mcom-address = <0x2b60>;
+		apple,host-irq-address = <0x2b08>;
+	};
 };
 
 /*
