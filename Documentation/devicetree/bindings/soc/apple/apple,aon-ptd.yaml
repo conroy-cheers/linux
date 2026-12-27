@@ -57,6 +57,35 @@ properties:
       - description: Index of the first 16-byte slot.
       - const: 1
 
+  apple,btm-wc-record:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Directory row of the battery monitor's worst-case record.
+    items:
+      - description: Record identifier.
+      - description: Record layout version.
+      - description: Index of the first 16-byte slot.
+      - description: Number of slots.
+
+  apple,btm-vdd-record:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Directory row of the battery monitor's supply voltage record.
+    items:
+      - description: Record identifier.
+      - description: Record layout version.
+      - description: Index of the first 16-byte slot.
+      - description: Number of slots.
+
+patternProperties:
+  '^apple,btm-pi[0-3]-record$':
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Directory row of one of the battery monitor's droop controller records.
+    items:
+      - description: Record identifier.
+      - description: Record layout version.
+      - description: Index of the first 16-byte slot.
+      - description: Number of slots.
+
 allOf:
   - if:
       properties:
