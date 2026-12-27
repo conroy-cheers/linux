@@ -17,7 +17,7 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		#cooling-cells = <2>;
-		/* AppleT8132CLPC MemoryPowerMap (0xfffffe000779ed20): states 0..5 in uW. */
+		/* AppleT8132CLPC MemoryPowerMap: states 0..5 in uW. */
 		apple,dcs-power-microwatt = <1504000 3712000 5504000
 					     7160000 8488000 10048000>;
 		apple,pmp = <&pmp>;

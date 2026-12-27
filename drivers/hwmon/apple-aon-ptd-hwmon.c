@@ -449,7 +449,7 @@ int apple_aon_ptd_read_btm(const struct device_node *np, struct apple_aon_ptd_bt
 						   1, pi_w))
 				continue;
 			/*
-			 * AppleBTMAONPMUAgent::readPICtrl (0xfffffe00091d7014):
+			 * AppleBTMAONPMUAgent::readPICtrl:
 			 * w[0] = signed Q16.16 integrator * 1e6
 			 * w[1] & 0xffffff = unsigned Q8.16 control effort * 1e6
 			 */

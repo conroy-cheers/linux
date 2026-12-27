@@ -2,10 +2,8 @@
 /*
  * Apple Abbey/Club PMU firmware SPMI mailbox driver (ApplePMUFirmwareDriver).
  *
- * Grounded in kernelcache.mac16g.macho:
- * - ApplePMUFirmwareDriver::mailboxTransactionGated (0xfffffe0009c4a71c)
- * - ApplePMUFirmwareDriver::setCPMSRate             (0xfffffe0009c4ad78)
- * - ApplePMUFirmwareDriver::setCPMSVDDDroopThreshold(0xfffffe0009c4ae64)
+ * Follows macOS's ApplePMUFirmwareDriver: mailboxTransactionGated, setCPMSRate
+ * and setCPMSVDDDroopThreshold.
  *
  * Shares the parent apple-spmi-nvmem regmap on the PMIC (0-0e Abbey), using
  * only the dedicated firmware-validated 11-byte mailbox at fw-mcom-address

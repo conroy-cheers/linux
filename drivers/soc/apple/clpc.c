@@ -3103,7 +3103,7 @@ EXPORT_SYMBOL_GPL(apple_clpc_sample_cpu_energy);
 
 /*
  * Hi-lo-hi 32-bit split read matching ApplePMGR::_readEnergyNodeCounter
- * (0xfffffe0009bef718, hw-dpe-reg byte 20 = 1 for all SOC_DPE counters).
+ * (hw-dpe-reg byte 20 = 1 for all SOC_DPE counters).
  */
 static u64 apple_clpc_read_dpe64(void __iomem *reg)
 {
@@ -4166,8 +4166,8 @@ static void apple_clpc_cpg_init(struct apple_clpc *clpc)
 
 /*
  * Phase 2A: AppleT8132CLPC UncorePerfSampler (CPM + 0x4100/0x4248/0x4180).
- * Exact enable sequence from UncorePerfSampler::enableCluster (0xfffffe0009fd204c)
- * and closed-loop asymmetric PI from CLPC::sampleSystemUncore (0xfffffe000a00189c).
+ * Exact enable sequence from UncorePerfSampler::enableCluster
+ * and closed-loop asymmetric PI from CLPC::sampleSystemUncore.
  */
 static void apple_clpc_uncore_init(struct apple_clpc *clpc)
 {
@@ -4249,7 +4249,7 @@ static void apple_clpc_uncore_enable_cluster(struct apple_clpc *clpc, unsigned i
 	void __iomem *ctrl = base + APPLE_CLPC_UNCORE_CTRL;
 	u64 v;
 
-	/* Exact UncorePerfSampler::enableCluster (0xfffffe0009fd204c) */
+	/* Exact UncorePerfSampler::enableCluster */
 	v = readq_relaxed(ctrl + 0x00);
 	writeq_relaxed(v & ~(0x3ULL | (0x3ULL << 20)), ctrl + 0x00);
 	v = readq_relaxed(ctrl + 0x08);
@@ -4394,7 +4394,7 @@ static void apple_clpc_uncore_sample(struct apple_clpc *clpc,
 }
 
 /*
- * Phase 2B: AppleT8132CLPC CoreMemStallSampler (0xfffffe0009fd1a0c..0x9fd1c10).
+ * Phase 2B: AppleT8132CLPC CoreMemStallSampler.
  * Dedicated Apple-IMPDEF sysregs s3_1_c15_c{0..2,8..12}_3 (separate from
  * apple_m1_cpu_pmu's s3_2_c15_*), restored on CPU_PM_EXIT and sampled only
  * on busy CPUs via non-blocking async CSD so idle NO_HZ cores never wake.
@@ -4468,7 +4468,7 @@ static void apple_clpc_stall_sample_local(struct apple_clpc_stall_pcpu *p)
 
 	if (p->valid && dt_ns >= 100000ULL && dt_ns <= 500000000ULL) {
 		/*
-		 * Exact AppleT8132CLPC CoreMemStallSampler (0xfffffe0009fd1a0c & 0xa00e490):
+		 * Exact AppleT8132CLPC CoreMemStallSampler:
 		 *   ctrl0[31:0]=0x3 enables the 5 dedicated stall counters:
 		 *     c0 (c8_3,  0x000c7847) = LLC/L2 stall cycles
 		 *     c1 (c9_3,  0x000c7841) = SoC/Fabric stall cycles

@@ -41,7 +41,7 @@
 
 /*
  * AppleT8132CLPC Layer 2 continuous PI PackageLimiter & DynamicSplit constants
- * (binary-verified from J713 DeviceTree.j713ap.adt + kernelcache.mac16g.macho):
+ * (from the J713's ADT and macOS):
  * - Effort scale: 0 .. APPLE_PMP_EFFORT_ONE (1,000,000 = uncapped, 0 = min OPP)
  * - pkg-avg-max-power            = 75.0 W (0x4b0000)
  * - pkg-avg-limiter-input-tc     = 900 ms, kp = 0.004330/W, ki = 0.01470/(W*s)
@@ -285,7 +285,7 @@ struct apple_pmp_power_policy {
 	unsigned int batt_btrs_pct;
 	long long batt_rc_i_q8[4]; /* Q8 mA currents for tau = 1s, 3.33s, 33.3s, 50s */
 	int batt_soc_pct, batt_temp_dc;
-	/* AppleT8132CLPC ANEForcedIdleLimiter PI (0xfffffe0009fb2da8) */
+	/* AppleT8132CLPC ANEForcedIdleLimiter PI */
 	int ane_avg_q8, ane_avg_mw, ane_pi_i, ane_effort;
 	unsigned int ane_duty_permille;
 	/* Skin-driven thermal mitigators (charger + display backlight) */
@@ -759,7 +759,7 @@ static inline void apple_pmp_apply_cpu_effort(struct apple_pmp_power_policy *s)
 
 /*
  * J713 ApplePassthroughPPM 4-RC 3-series battery impedance & voltage-droop model
- * (grounded in kernelcache ApplePPMBatteryModel4RC + J713 /arm-io/pmgr/ppm
+ * (from macOS's ApplePPMBatteryModel4RC + J713 /arm-io/pmgr/ppm
  * cpms-dt-curve[0..1] + cpms-batt2client = 0.80):
  * - Exact 4-RC pole frequencies from ApplePPMBatteryModel4RC rodata:
  *     f = [1.00, 0.30, 0.03, 0.02] Hz  (tau = [1.0, 3.33, 33.3, 50.0] s)
@@ -1502,8 +1502,8 @@ apple_pmp_rail_state(const unsigned int cost[APPLE_PMP_MAX_RAIL_STATES],
 }
 
 /*
- * Closed-loop MemoryLimiter (0xfffffe0009fb4de4) + FabricLimiter (0xfffffe0009fb4720)
- * + updateInternalLimit (0xfffffe0009fd6e90) + fabric-mem-separation-max.
+ * Closed-loop MemoryLimiter + FabricLimiter + updateInternalLimit +
+ * fabric-mem-separation-max.
  */
 static inline void apple_pmp_mem_fabric_step(struct apple_pmp_power_policy *s,
 					     unsigned long long ms,
@@ -1553,9 +1553,9 @@ static inline void apple_pmp_mem_fabric_step(struct apple_pmp_power_policy *s,
 				 APPLE_PMP_EFFORT_ONE);
 
 	/*
-	 * Match macOS MemoryLimiter::run (0xfffffe0009fb4e6c) / FabricLimiter::run
-	 * (0xfffffe0009fb47a8): mem-limiter-high-cpu-states-en = 0 disables ratio
-	 * throttling while the package is unconstrained (cool, AC, pkg_eff == 100%).
+	 * Match macOS MemoryLimiter::run / FabricLimiter::run:
+	 * mem-limiter-high-cpu-states-en = 0 disables ratio throttling while the
+	 * package is unconstrained (cool, AC, pkg_eff == 100%).
 	 */
 	bool ratio_active = compute_mw >= 3000U &&
 			    (s->pkg_effort < APPLE_PMP_EFFORT_ONE ||
@@ -1639,7 +1639,7 @@ static inline void apple_pmp_mem_fabric_step(struct apple_pmp_power_policy *s,
 }
 
 /*
- * AppleT8132CLPC clpc::power::ANEForcedIdleLimiter::run (0xfffffe0009fb2da8):
+ * AppleT8132CLPC clpc::power::ANEForcedIdleLimiter::run:
  * closed-loop PI controller comparing filtered ANE power (ANE_DPE / util proxy)
  * against the thermal/DRAM/LPM target budget and outputting duty cycle in
  * [250, 1000] permille for forced-idle pacing in drivers/accel/ane/.
