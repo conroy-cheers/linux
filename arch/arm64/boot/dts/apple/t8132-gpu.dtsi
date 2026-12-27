@@ -104,4 +104,8 @@
 /* The existing report provider owns readiness for shared PMP commands. */
 &pmp {
 	apple,pmp-report = <&pmp_report>;
+	/* What the CPU/GPU thermal policy on the PMP's sensors reads and drives. */
+	apple,smc = <&smc>;
+	apple,clpc = <&clpc>;
+	apple,aon-ptd = <&aon_ptd>;
 };

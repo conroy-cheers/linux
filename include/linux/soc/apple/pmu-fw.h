@@ -6,35 +6,31 @@
 #include <linux/kconfig.h>
 #include <linux/types.h>
 
+struct device_node;
+
+/* @np is the mailbox's node. May sleep; -ENODEV while no driver is bound. */
 #if IS_REACHABLE(CONFIG_APPLE_CLPC)
-bool apple_pmu_fw_available(void);
-bool apple_pmu_fw_supports_auto_rate(void);
-bool apple_pmu_fw_supports_vdd_droop(void);
-int apple_pmu_fw_set_cpms_rate(u16 rate_ms);
-int apple_pmu_fw_set_vdd_droop_mv(u32 mv);
-int apple_pmu_fw_write_host_irq(u8 trigger_id);
+bool apple_pmu_fw_supports_auto_rate(const struct device_node *np);
+bool apple_pmu_fw_supports_vdd_droop(const struct device_node *np);
+int apple_pmu_fw_set_cpms_rate(const struct device_node *np, u16 rate_ms);
+int apple_pmu_fw_set_vdd_droop_mv(const struct device_node *np, u32 mv);
 #else
-static inline bool apple_pmu_fw_available(void)
+static inline bool apple_pmu_fw_supports_auto_rate(const struct device_node *np)
 {
 	return false;
 }
-static inline bool apple_pmu_fw_supports_auto_rate(void)
+
+static inline bool apple_pmu_fw_supports_vdd_droop(const struct device_node *np)
 {
 	return false;
 }
-static inline bool apple_pmu_fw_supports_vdd_droop(void)
-{
-	return false;
-}
-static inline int apple_pmu_fw_set_cpms_rate(u16 rate_ms)
+
+static inline int apple_pmu_fw_set_cpms_rate(const struct device_node *np, u16 rate_ms)
 {
 	return -ENODEV;
 }
-static inline int apple_pmu_fw_set_vdd_droop_mv(u32 mv)
-{
-	return -ENODEV;
-}
-static inline int apple_pmu_fw_write_host_irq(u8 trigger_id)
+
+static inline int apple_pmu_fw_set_vdd_droop_mv(const struct device_node *np, u32 mv)
 {
 	return -ENODEV;
 }

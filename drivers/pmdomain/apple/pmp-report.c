@@ -1389,6 +1389,23 @@ static bool apple_pmp_smc_ppm_drain_locked(struct apple_pmp_report *rep,
 	return true;
 }
 
+/*
+ * Take budgets again. Returns true if the caller must enable_irq() after it
+ * dropped the lock: the handler disables a line that fires before the firmware
+ * is up.
+ */
+static bool apple_pmp_smc_ppm_resume_locked(struct apple_pmp_report *rep, bool force)
+{
+	bool need_enable = rep->smc_ppm_irq_disabled;
+
+	lockdep_assert_held(&rep->smc_ppm_lock);
+	rep->smc_ppm_irq_disabled = false;
+	apple_pmp_smc_ppm_irq_unmask_locked(rep);
+	if (apple_pmp_report_running(rep))
+		apple_pmp_smc_ppm_drain_locked(rep, force);
+	return need_enable;
+}
+
 static irqreturn_t apple_pmp_smc_ppm_isr(int irq, void *data)
 {
 	struct apple_pmp_report *rep = data;
@@ -1430,41 +1447,42 @@ static irqreturn_t apple_pmp_smc_ppm_isr(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-int apple_pmp_report_read_smc_budget(struct apple_pmp_smc_budget *out)
+/*
+ * The SMC sends a budget when it changes, not periodically: over a minute can
+ * pass between packets with the last one still in force, so age says nothing.
+ * What ends a budget is the link that would carry its replacement: a crashed or
+ * sleeping PMP, or an interrupt that is masked or disabled, leaves out->valid
+ * clear and the governor on its own limits.
+ */
+int apple_pmp_report_read_smc_budget(const struct device_node *np,
+				     struct apple_pmp_smc_budget *out)
 {
 	struct apple_pmp_report *rep;
-	unsigned long flags;
-	int ret = -ENODEV;
 
-	if (!out)
-		return -EINVAL;
 	memset(out, 0, sizeof(*out));
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		if (!rep->offsets->smc_to_ppm_count)
-			continue;
-		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
-		out->last_rx_ns = rep->smc_ppm_last_rx_ns;
-		out->pkg_mw = rep->smc_ppm_pkg_mw;
-		out->smc_power_mw = rep->smc_ppm_smc_power_mw;
-		out->voltreg_mw = rep->smc_ppm_voltreg_mw;
-		out->dram_th1_mw = rep->smc_ppm_dram_th1_mw;
-		out->dram_th2_mw = rep->smc_ppm_dram_th2_mw;
-		out->dram_ce_mw = rep->smc_ppm_dram_ce_mw;
-		out->pwrmode_mw = rep->smc_ppm_pwrmode_mw;
-		out->hipmode_mw = rep->smc_ppm_hipmode_mw;
-		out->camfloor_mw = rep->smc_ppm_camfloor_mw;
-		out->util_mw = rep->smc_ppm_util_mw;
-		out->bg_mw = rep->smc_ppm_bg_mw;
-		out->valid = rep->smc_ppm_rx_packets > 0;
-		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
-		ret = 0;
-		break;
-	}
-	rcu_read_unlock();
+	guard(rcu)();
+	rep = apple_pmp_report_find_rcu(np);
+	if (!rep || !rep->offsets->smc_to_ppm_count)
+		return -ENODEV;
 
-	return ret;
+	guard(spinlock_irqsave)(&rep->smc_ppm_lock);
+	out->last_rx_ns = rep->smc_ppm_last_rx_ns;
+	out->pkg_mw = rep->smc_ppm_pkg_mw;
+	out->smc_power_mw = rep->smc_ppm_smc_power_mw;
+	out->voltreg_mw = rep->smc_ppm_voltreg_mw;
+	out->dram_th1_mw = rep->smc_ppm_dram_th1_mw;
+	out->dram_th2_mw = rep->smc_ppm_dram_th2_mw;
+	out->dram_ce_mw = rep->smc_ppm_dram_ce_mw;
+	out->pwrmode_mw = rep->smc_ppm_pwrmode_mw;
+	out->hipmode_mw = rep->smc_ppm_hipmode_mw;
+	out->camfloor_mw = rep->smc_ppm_camfloor_mw;
+	out->util_mw = rep->smc_ppm_util_mw;
+	out->bg_mw = rep->smc_ppm_bg_mw;
+	out->valid = rep->smc_ppm_rx_packets > 0 && !rep->smc_ppm_sleeping &&
+		     rep->smc_ppm_irq_enabled && !rep->smc_ppm_irq_disabled &&
+		     apple_pmp_report_fw_valid(rep);
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_read_smc_budget);
 
@@ -1472,15 +1490,13 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_read_smc_budget);
  * Write CLPC-TO-SMC package/CPU power telemetry (3 slots of 32-bit IEEE
  * binary32 Watts, matching AppleT8132CLPC clpc::CLPC::sampleMain()).
  */
-int apple_pmp_report_write_clpc_telemetry(const struct apple_pmp_clpc_telemetry *in)
+int apple_pmp_report_write_clpc_telemetry(const struct device_node *np,
+					  const struct apple_pmp_clpc_telemetry *in)
 {
+	const struct apple_pmp_report_offsets *offs;
 	struct apple_pmp_report *rep;
-	unsigned long flags;
+	unsigned int i;
 	u64 words[3];
-	int ret = -ENODEV;
-
-	if (!in)
-		return -EINVAL;
 
 	words[0] = (u64)apple_pmp_mw_to_f32(in->pkg_1s_mw) |
 		   ((u64)apple_pmp_mw_to_f32(in->pkg_100ms_mw) << 32);
@@ -1488,32 +1504,24 @@ int apple_pmp_report_write_clpc_telemetry(const struct apple_pmp_clpc_telemetry 
 		   ((u64)apple_pmp_mw_to_f32(in->cpu_100ms_mw) << 32);
 	words[2] = (u64)apple_pmp_mw_to_f32(in->pkg_limit_mw) << 32;
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		const struct apple_pmp_report_offsets *offs = rep->offsets;
-		unsigned int i;
+	guard(rcu)();
+	rep = apple_pmp_report_find_rcu(np);
+	if (!rep)
+		return -ENODEV;
+	offs = rep->offsets;
+	if (offs->clpc_to_smc_count < ARRAY_SIZE(words) || !offs->update)
+		return -ENODEV;
 
-		if (offs->clpc_to_smc_count < 3 || !offs->update)
-			continue;
-		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
-		if (!rep->smc_ppm_sleeping && apple_pmp_report_fw_valid(rep)) {
-			for (i = 0; i < 3; i++) {
-				writeq(words[i],
-				       rep->base + offs->update +
-				       (offs->clpc_to_smc_entry + i) * sizeof(u64));
-				rep->clpc_smc_last_words[i] = words[i];
-			}
-			rep->clpc_smc_tx_count++;
-			ret = 0;
-		} else {
-			ret = -EAGAIN;
-		}
-		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
-		break;
+	guard(spinlock_irqsave)(&rep->smc_ppm_lock);
+	if (rep->smc_ppm_sleeping || !apple_pmp_report_fw_valid(rep))
+		return -EAGAIN;
+	for (i = 0; i < ARRAY_SIZE(words); i++) {
+		writeq(words[i], rep->base + offs->update +
+		       (offs->clpc_to_smc_entry + i) * sizeof(u64));
+		rep->clpc_smc_last_words[i] = words[i];
 	}
-	rcu_read_unlock();
-
-	return ret;
+	rep->clpc_smc_tx_count++;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_write_clpc_telemetry);
 
@@ -1521,40 +1529,32 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_write_clpc_telemetry);
  * Read PMP PTD hardware SoC energy accumulators: AVD-NRG (entry 452),
  * SOC-AON-NRG (entry 453), and SOC-REST-NRG (entry 454). Read-only MMIO.
  */
-int apple_pmp_report_read_soc_energy(struct apple_pmp_soc_energy *out)
+int apple_pmp_report_read_soc_energy(const struct device_node *np,
+				     struct apple_pmp_soc_energy *out)
 {
 	struct apple_pmp_report *rep;
-	int ret = -ENODEV;
+	u32 entry;
+	u64 meta;
 
-	if (!out)
-		return -EINVAL;
 	memset(out, 0, sizeof(*out));
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		u32 base_entry = rep->offsets->soc_nrg_entry;
-		u64 meta;
-
-		if (!base_entry ||
-		    (u64)(base_entry + 3U) * 16ULL > rep->reg_size)
-			continue;
-		if (!apple_pmp_report_running(rep)) {
-			ret = -EAGAIN;
-			break;
-		}
-		apple_pmp_ptd_read128(rep->base + (u64)base_entry * 16ULL,
-				      &out->avd_ticks, &meta);
-		apple_pmp_ptd_read128(rep->base + (u64)(base_entry + 1U) * 16ULL,
-				      &out->aon_ticks, &meta);
-		apple_pmp_ptd_read128(rep->base + (u64)(base_entry + 2U) * 16ULL,
-				      &out->rest_ticks, &meta);
-		out->timestamp_ns = ktime_get_mono_fast_ns();
-		ret = 0;
-		break;
-	}
-	rcu_read_unlock();
-
-	return ret;
+	guard(rcu)();
+	rep = apple_pmp_report_find_rcu(np);
+	if (!rep)
+		return -ENODEV;
+	entry = rep->offsets->soc_nrg_entry;
+	if (!entry || (u64)(entry + 3U) * 16ULL > rep->reg_size)
+		return -ENODEV;
+	if (!apple_pmp_report_running(rep))
+		return -EAGAIN;
+	apple_pmp_ptd_read128(rep->base + (u64)entry * 16ULL,
+			      &out->avd_ticks, &meta);
+	apple_pmp_ptd_read128(rep->base + (u64)(entry + 1U) * 16ULL,
+			      &out->aon_ticks, &meta);
+	apple_pmp_ptd_read128(rep->base + (u64)(entry + 2U) * 16ULL,
+			      &out->rest_ticks, &meta);
+	out->timestamp_ns = ktime_get_mono_fast_ns();
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_read_soc_energy);
 
@@ -1567,41 +1567,28 @@ static bool apple_pmp_report_effort_valid(const struct apple_pmp_report *rep);
  *   allow_q24    = 0x1000000 - throttle_q24
  *   flags        = data >> 56
  */
-int apple_pmp_report_read_pmu_effort(u32 *effort_ppm, u8 *flags)
+int apple_pmp_report_read_pmu_effort(const struct device_node *np, u32 *effort_ppm)
 {
 	struct apple_pmp_report *rep;
-	int ret = -ENODEV;
+	u64 data = 0, meta = 0;
+	u32 entry, throttle_q24, allow_q24;
 
-	if (!effort_ppm)
-		return -EINVAL;
 	*effort_ppm = 1000000U;
-	if (flags)
-		*flags = 0;
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		u32 entry = rep->offsets->pmu_to_clpc_entry;
-		u64 data = 0, meta = 0;
-		u32 throttle_q24, allow_q24;
-
-		if (!entry || (u64)(entry + 1U) * 16ULL > rep->reg_size)
-			continue;
-		if (!apple_pmp_report_running(rep) || !apple_pmp_report_effort_valid(rep)) {
-			ret = -EAGAIN;
-			break;
-		}
-		apple_pmp_ptd_read128(rep->base + (u64)entry * 16ULL, &data, &meta);
-		throttle_q24 = (u32)((data >> 24) & 0xffffff00ULL);
-		allow_q24 = throttle_q24 >= 0x1000000U ? 0U : (0x1000000U - throttle_q24);
-		*effort_ppm = (u32)(((u64)allow_q24 * 1000000ULL + 0x800000ULL) >> 24);
-		if (flags)
-			*flags = (u8)(data >> 56);
-		ret = 0;
-		break;
-	}
-	rcu_read_unlock();
-
-	return ret;
+	guard(rcu)();
+	rep = apple_pmp_report_find_rcu(np);
+	if (!rep)
+		return -ENODEV;
+	entry = rep->offsets->pmu_to_clpc_entry;
+	if (!entry || (u64)(entry + 1U) * 16ULL > rep->reg_size)
+		return -ENODEV;
+	if (!apple_pmp_report_running(rep) || !apple_pmp_report_effort_valid(rep))
+		return -EAGAIN;
+	apple_pmp_ptd_read128(rep->base + (u64)entry * 16ULL, &data, &meta);
+	throttle_q24 = (u32)((data >> 24) & 0xffffff00ULL);
+	allow_q24 = throttle_q24 >= 0x1000000U ? 0U : (0x1000000U - throttle_q24);
+	*effort_ppm = (u32)(((u64)allow_q24 * 1000000ULL + 0x800000ULL) >> 24);
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_read_pmu_effort);
 
@@ -2088,12 +2075,14 @@ static void apple_pmp_report_ready_work(struct work_struct *work)
 		 readq(rep->base + offs->status), want);
 	apple_pmp_report_t6050_boot(rep);
 	if (rep->smc_ppm_irq > 0 && apple_pmp_report_fw_valid(rep)) {
+		bool need_enable = false;
+
 		spin_lock_irqsave(&rep->smc_ppm_lock, flags);
-		if (!rep->smc_ppm_sleeping) {
-			apple_pmp_smc_ppm_irq_unmask_locked(rep);
-			apple_pmp_smc_ppm_drain_locked(rep, true);
-		}
+		if (!rep->smc_ppm_sleeping)
+			need_enable = apple_pmp_smc_ppm_resume_locked(rep, true);
 		spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
+		if (need_enable)
+			enable_irq(rep->smc_ppm_irq);
 	}
 }
 
@@ -2279,15 +2268,8 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 
 			spin_lock_irqsave(&rep->smc_ppm_lock, flags);
 			rep->smc_ppm_sleeping = false;
-			if (apple_pmp_report_fw_valid(rep)) {
-				if (rep->smc_ppm_irq_disabled) {
-					rep->smc_ppm_irq_disabled = false;
-					need_enable = true;
-				}
-				apple_pmp_smc_ppm_irq_unmask_locked(rep);
-				if (apple_pmp_report_running(rep))
-					apple_pmp_smc_ppm_drain_locked(rep, false);
-			}
+			if (apple_pmp_report_fw_valid(rep))
+				need_enable = apple_pmp_smc_ppm_resume_locked(rep, false);
 			spin_unlock_irqrestore(&rep->smc_ppm_lock, flags);
 			if (need_enable)
 				enable_irq(rep->smc_ppm_irq);

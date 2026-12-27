@@ -243,6 +243,11 @@ struct ane_h16_session_ops {
 	 */
 	void (*busy)(void *ctx, bool busy);
 	/*
+	 * Optional. The share of time, in permille, the engine may execute, for
+	 * the thermal governor's forced idle. Called with the session lock held.
+	 */
+	unsigned int (*duty)(void *ctx);
+	/*
 	 * Optional. The engine is parked (off, no firmware) until a request needs
 	 * it: bring it up, or return an error if it can't come up now. When
 	 * @held is non-NULL and the backend wakes the engine under a runtime-PM

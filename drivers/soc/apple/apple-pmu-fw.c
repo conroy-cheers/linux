@@ -27,6 +27,7 @@
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/list.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -49,12 +50,11 @@
 #define PMU_FW_RSP_VDD_DROOP	0x07
 
 #define PMU_FW_TIMEOUT_MS	250
-#define APPLE_PMU_FW_MAX_DEVS	2
 
 struct apple_pmu_fw {
+	struct list_head list;
 	struct device *dev;
 	struct regmap *map;
-	unsigned int index;
 	u16 mcom_addr;
 	u16 host_irq_addr;
 	int irq;
@@ -73,8 +73,9 @@ struct apple_pmu_fw {
 	u8 last_rx[5];
 };
 
-static DEFINE_MUTEX(apple_pmu_fw_global_lock);
-static struct apple_pmu_fw *apple_pmu_fw_devs[APPLE_PMU_FW_MAX_DEVS];
+/* Protects the list; held across a call so the mailbox cannot unbind under it. */
+static DEFINE_MUTEX(apple_pmu_fw_list_lock);
+static LIST_HEAD(apple_pmu_fw_list);
 
 static irqreturn_t apple_pmu_fw_irq(int irq, void *data)
 {
@@ -217,96 +218,54 @@ static int apple_pmu_fw_set_droop_inst(struct apple_pmu_fw *fw, u32 mv)
 	return ret;
 }
 
-bool apple_pmu_fw_available(void)
+static struct apple_pmu_fw *apple_pmu_fw_find_locked(const struct device_node *np)
 {
-	unsigned int i;
-	bool avail = false;
+	struct apple_pmu_fw *fw;
 
-	mutex_lock(&apple_pmu_fw_global_lock);
-	for (i = 0; i < APPLE_PMU_FW_MAX_DEVS; i++) {
-		if (apple_pmu_fw_devs[i]) {
-			avail = true;
-			break;
-		}
-	}
-	mutex_unlock(&apple_pmu_fw_global_lock);
-	return avail;
+	lockdep_assert_held(&apple_pmu_fw_list_lock);
+	list_for_each_entry(fw, &apple_pmu_fw_list, list)
+		if (np && fw->dev->of_node == np)
+			return fw;
+	return NULL;
 }
-EXPORT_SYMBOL_GPL(apple_pmu_fw_available);
 
-bool apple_pmu_fw_supports_auto_rate(void)
+bool apple_pmu_fw_supports_auto_rate(const struct device_node *np)
 {
-	unsigned int i;
-	bool sup = false;
+	struct apple_pmu_fw *fw;
 
-	mutex_lock(&apple_pmu_fw_global_lock);
-	for (i = 0; i < APPLE_PMU_FW_MAX_DEVS; i++) {
-		if (apple_pmu_fw_devs[i] && apple_pmu_fw_devs[i]->has_auto_rate) {
-			sup = true;
-			break;
-		}
-	}
-	mutex_unlock(&apple_pmu_fw_global_lock);
-	return sup;
+	guard(mutex)(&apple_pmu_fw_list_lock);
+	fw = apple_pmu_fw_find_locked(np);
+	return fw && fw->has_auto_rate;
 }
 EXPORT_SYMBOL_GPL(apple_pmu_fw_supports_auto_rate);
 
-bool apple_pmu_fw_supports_vdd_droop(void)
+bool apple_pmu_fw_supports_vdd_droop(const struct device_node *np)
 {
-	unsigned int i;
-	bool sup = false;
+	struct apple_pmu_fw *fw;
 
-	mutex_lock(&apple_pmu_fw_global_lock);
-	for (i = 0; i < APPLE_PMU_FW_MAX_DEVS; i++) {
-		if (apple_pmu_fw_devs[i] && apple_pmu_fw_devs[i]->has_vthr) {
-			sup = true;
-			break;
-		}
-	}
-	mutex_unlock(&apple_pmu_fw_global_lock);
-	return sup;
+	guard(mutex)(&apple_pmu_fw_list_lock);
+	fw = apple_pmu_fw_find_locked(np);
+	return fw && fw->has_vthr;
 }
 EXPORT_SYMBOL_GPL(apple_pmu_fw_supports_vdd_droop);
 
-int apple_pmu_fw_set_cpms_rate(u16 rate_ms)
+int apple_pmu_fw_set_cpms_rate(const struct device_node *np, u16 rate_ms)
 {
-	unsigned int i;
-	int ret = -ENODEV;
+	struct apple_pmu_fw *fw;
 
-	mutex_lock(&apple_pmu_fw_global_lock);
-	for (i = 0; i < APPLE_PMU_FW_MAX_DEVS; i++) {
-		struct apple_pmu_fw *fw = apple_pmu_fw_devs[i];
-		int err;
-
-		if (!fw)
-			continue;
-		err = apple_pmu_fw_set_rate_inst(fw, rate_ms);
-		if (ret == -ENODEV || err)
-			ret = err;
-	}
-	mutex_unlock(&apple_pmu_fw_global_lock);
-	return ret;
+	guard(mutex)(&apple_pmu_fw_list_lock);
+	fw = apple_pmu_fw_find_locked(np);
+	return fw ? apple_pmu_fw_set_rate_inst(fw, rate_ms) : -ENODEV;
 }
 EXPORT_SYMBOL_GPL(apple_pmu_fw_set_cpms_rate);
 
-int apple_pmu_fw_set_vdd_droop_mv(u32 mv)
+int apple_pmu_fw_set_vdd_droop_mv(const struct device_node *np, u32 mv)
 {
-	unsigned int i;
-	int ret = -ENODEV;
+	struct apple_pmu_fw *fw;
 
-	mutex_lock(&apple_pmu_fw_global_lock);
-	for (i = 0; i < APPLE_PMU_FW_MAX_DEVS; i++) {
-		struct apple_pmu_fw *fw = apple_pmu_fw_devs[i];
-		int err;
-
-		if (!fw)
-			continue;
-		err = apple_pmu_fw_set_droop_inst(fw, mv);
-		if (ret == -ENODEV || err)
-			ret = err;
-	}
-	mutex_unlock(&apple_pmu_fw_global_lock);
-	return ret;
+	guard(mutex)(&apple_pmu_fw_list_lock);
+	fw = apple_pmu_fw_find_locked(np);
+	return fw ? apple_pmu_fw_set_droop_inst(fw, mv) : -ENODEV;
 }
 EXPORT_SYMBOL_GPL(apple_pmu_fw_set_vdd_droop_mv);
 
@@ -326,26 +285,6 @@ static int apple_pmu_fw_write_host_irq_inst(struct apple_pmu_fw *fw,
 	return ret;
 }
 
-int apple_pmu_fw_write_host_irq(u8 trigger_id)
-{
-	unsigned int i;
-	int ret = -ENODEV;
-
-	mutex_lock(&apple_pmu_fw_global_lock);
-	for (i = 0; i < APPLE_PMU_FW_MAX_DEVS; i++) {
-		struct apple_pmu_fw *fw = apple_pmu_fw_devs[i];
-		int err;
-
-		if (!fw)
-			continue;
-		err = apple_pmu_fw_write_host_irq_inst(fw, trigger_id);
-		if (ret == -ENODEV || err)
-			ret = err;
-	}
-	mutex_unlock(&apple_pmu_fw_global_lock);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(apple_pmu_fw_write_host_irq);
 
 static ssize_t host_irq_store(struct device *dev,
 			      struct device_attribute *attr,
@@ -438,22 +377,16 @@ ATTRIBUTE_GROUPS(apple_pmu_fw);
 static void apple_pmu_fw_unregister(void *data)
 {
 	struct apple_pmu_fw *fw = data;
-	unsigned int i;
 
-	mutex_lock(&apple_pmu_fw_global_lock);
-	for (i = 0; i < APPLE_PMU_FW_MAX_DEVS; i++) {
-		if (apple_pmu_fw_devs[i] == fw)
-			apple_pmu_fw_devs[i] = NULL;
-	}
-	mutex_unlock(&apple_pmu_fw_global_lock);
+	guard(mutex)(&apple_pmu_fw_list_lock);
+	list_del(&fw->list);
 }
 
 static int apple_pmu_fw_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct apple_pmu_fw *fw;
-	u32 mcom = 0x2b60, hirq = 0x2b08, idx = 0;
-	unsigned int slot;
+	u32 mcom = 0x2b60, hirq = 0x2b08;
 	int ret;
 
 	fw = devm_kzalloc(dev, sizeof(*fw), GFP_KERNEL);
@@ -497,31 +430,16 @@ static int apple_pmu_fw_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, fw);
-	mutex_lock(&apple_pmu_fw_global_lock);
-	if (!of_property_read_u32(dev->of_node, "apple,pmu-index", &idx) &&
-	    idx < APPLE_PMU_FW_MAX_DEVS && !apple_pmu_fw_devs[idx]) {
-		slot = idx;
-	} else {
-		for (slot = 0; slot < APPLE_PMU_FW_MAX_DEVS; slot++) {
-			if (!apple_pmu_fw_devs[slot])
-				break;
-		}
-	}
-	if (slot >= APPLE_PMU_FW_MAX_DEVS) {
-		mutex_unlock(&apple_pmu_fw_global_lock);
-		return -ENOSPC;
-	}
-	fw->index = slot;
-	apple_pmu_fw_devs[slot] = fw;
-	mutex_unlock(&apple_pmu_fw_global_lock);
+	scoped_guard(mutex, &apple_pmu_fw_list_lock)
+		list_add_tail(&fw->list, &apple_pmu_fw_list);
 
 	ret = devm_add_action_or_reset(dev, apple_pmu_fw_unregister, fw);
 	if (ret)
 		return ret;
 
 	device_enable_async_suspend(dev);
-	dev_info(dev, "PMU%u firmware mailbox ready (mcom=0x%04x, irq=%d, auto_rate=%u, vthr=%u)\n",
-		 fw->index, fw->mcom_addr, fw->irq,
+	dev_info(dev, "PMU firmware mailbox ready (mcom=0x%04x, irq=%d, auto_rate=%u, vthr=%u)\n",
+		 fw->mcom_addr, fw->irq,
 		 fw->has_auto_rate, fw->has_vthr);
 	return 0;
 }

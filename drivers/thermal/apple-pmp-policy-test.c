@@ -70,15 +70,16 @@ static void apple_pmp_test_critical_confirmation(struct kunit *test)
 
 static void apple_pmp_test_power_validation(struct kunit *test)
 {
+	const struct apple_pmp_policy_cfg cfg = apple_pmp_policy_cfg_default();
 	struct apple_pmp_power_policy state;
 	u32 mw;
 	u32 rails[3] = { 4000, 1000, 0 };
 
-	KUNIT_EXPECT_TRUE(test, apple_pmp_power_decode(0x3f800000, &mw));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_float_milli_decode(0x3f800000, cfg.rail_max_mw, &mw));
 	KUNIT_EXPECT_EQ(test, mw, 1000U);
-	KUNIT_EXPECT_FALSE(test, apple_pmp_power_decode(0x7f800000, &mw));
-	KUNIT_EXPECT_FALSE(test, apple_pmp_power_decode(0xbf800000, &mw));
-	KUNIT_EXPECT_FALSE(test, apple_pmp_power_decode(0x42500000, &mw));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_float_milli_decode(0x7f800000, cfg.rail_max_mw, &mw));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_float_milli_decode(0xbf800000, cfg.rail_max_mw, &mw));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_float_milli_decode(0x42500000, cfg.rail_max_mw, &mw));
 	apple_pmp_power_init(&state);
 	apple_pmp_power_sample(&state, 500000000, rails, 60000, -EIO);
 	KUNIT_EXPECT_TRUE(test, state.fault);
@@ -1398,7 +1399,51 @@ static void apple_pmp_test_profile_studio_desktop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state.soc_cap_state, 4U);
 }
 
+/* A rail's states by what they cost, or evenly spaced without figures. */
+static void apple_pmp_test_rail_state(struct kunit *test)
+{
+	static const unsigned int none[APPLE_PMP_MAX_RAIL_STATES];
+	static const unsigned int cost[APPLE_PMP_MAX_RAIL_STATES] = {
+		1000, 2000, 6000, 11000
+	};
+
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(cost, 3, -1), 0U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(cost, 3, 0), 0U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(cost, 3, 99999), 0U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(cost, 3, 100000), 1U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(cost, 3, 499999), 1U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(cost, 3, 500000), 2U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(cost, 3, 999999), 2U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(cost, 3, APPLE_PMP_EFFORT_ONE), 3U);
+
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(none, 7, 500000), 3U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(none, 7, APPLE_PMP_EFFORT_ONE), 7U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_rail_state(none, 0, 500000), 0U);
+}
+
+/* A pack that shows up late gets its own model; the same one keeps what it learned. */
+static void apple_pmp_test_battery_cells(struct kunit *test)
+{
+	struct apple_pmp_power_policy state;
+
+	apple_pmp_power_init(&state);
+	KUNIT_EXPECT_EQ(test, state.cfg.battery_cells, 0U);
+	KUNIT_EXPECT_EQ(test, state.batt_vcut_mv, 0U);
+
+	apple_pmp_battery_set_cells(&state, 3);
+	KUNIT_EXPECT_EQ(test, state.batt_vcut_mv, 9300U);
+	KUNIT_EXPECT_EQ(test, state.batt_r_mohm, 300U + APPLE_PMP_BATT_TRACE_R_MOHM);
+
+	state.batt_vcut_mv = 9000;
+	state.batt_r_mohm = 200;
+	apple_pmp_battery_set_cells(&state, 3);
+	KUNIT_EXPECT_EQ(test, state.batt_vcut_mv, 9000U);
+	KUNIT_EXPECT_EQ(test, state.batt_r_mohm, 200U);
+}
+
 static struct kunit_case apple_pmp_policy_cases[] = {
+	KUNIT_CASE(apple_pmp_test_rail_state),
+	KUNIT_CASE(apple_pmp_test_battery_cells),
 	KUNIT_CASE(apple_pmp_test_fault_recovery),
 	KUNIT_CASE(apple_pmp_test_poll_cadence),
 	KUNIT_CASE(apple_pmp_test_critical_confirmation),

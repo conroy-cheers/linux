@@ -27,7 +27,9 @@
 #include <linux/cpufreq.h>
 #include <linux/smp.h>
 #ifdef CONFIG_ARM64
+#include <asm/cputype.h>
 #include <asm/sysreg.h>
+#include <asm/virt.h>
 #endif
 #include <linux/kref.h>
 #include <linux/ktime.h>
@@ -119,8 +121,6 @@ module_param(enable_coh_freq_limit, bool, 0644);
 MODULE_PARM_DESC(enable_coh_freq_limit,
 		 "Enable AppleT8132CLPC coherency-stall CPU frequency ceiling");
 
-static atomic_t apple_clpc_ane_duty = ATOMIC_INIT(1000);
-
 struct apple_clpc_stall_pcpu {
 	call_single_data_t csd;
 	atomic_t csd_busy;
@@ -137,6 +137,16 @@ struct apple_clpc_stall_pcpu {
 
 static DEFINE_PER_CPU(struct apple_clpc_stall_pcpu, apple_clpc_stall_cpu);
 static void apple_clpc_stall_enable_ipi(void *info);
+
+static bool apple_clpc_cpu_has_impdef(void)
+{
+#ifdef CONFIG_ARM64
+	/* A guest sees the host's MIDR, but its hypervisor traps these. */
+	return read_cpuid_implementor() == ARM_CPU_IMP_APPLE && is_kernel_in_hyp_mode();
+#else
+	return false;
+#endif
+}
 
 enum apple_clpc_rail {
 	APPLE_CLPC_DCS,
@@ -320,6 +330,7 @@ struct apple_clpc_hw {
 	bool has_uncore_sampler;
 	bool has_core_memstall;
 	unsigned int fab_mem_sep_max;
+	const struct apple_clpc_rail_info *rail_info;
 };
 
 struct apple_soc_dpe_desc {
@@ -445,6 +456,8 @@ struct apple_clpc_ane {
 	u64 updated_ns;
 	u64 sequence;
 	struct delayed_work *wake;
+	/* Share of time the engine may execute, set by the thermal governor. */
+	unsigned int duty_permille;
 	/* Power-gated ANE DPE counter (64 fJ/tick) + always-on PS_ANE_SYS reg */
 	void __iomem *dpe_reg;
 	void __iomem *ps_reg;
@@ -597,18 +610,17 @@ struct apple_clpc {
 	/* Thermal PackageLimiter/DynamicSplit GPU cap, Memory/Fabric & ANE backoff */
 	unsigned int thermal_gpu_cap_mw;
 	unsigned int thermal_gpu_cap_level;
-	unsigned int dram_budget_mw;
-	int thermal_pkg_effort;
 	unsigned int dcs_cap_state;
 	unsigned int soc_cap_state;
 	unsigned int fab_mem_sep_max;
 	bool hard_dcs_ceiling;
 	unsigned int applied_dcs_ceiling;
 	bool ane_thermal_limit;
-	unsigned int ane_duty_permille;
 	unsigned int ane_util_permille;
 	/* Phase 2A: CPM UncorePerfSampler (+0x4100/+0x4248/+0x4180, ev 0x65/0x66) */
 	void __iomem *uncore_regs[APPLE_CLPC_MAX_CLUSTERS];
+	/* A CPU of each block's cluster, or negative where the DT names none */
+	int uncore_cpu[APPLE_CLPC_MAX_CLUSTERS];
 	unsigned int nr_uncore_regs;
 	bool uncore_enabled;
 	u64 uncore_last[APPLE_CLPC_MAX_CLUSTERS][2];
@@ -930,7 +942,7 @@ static struct apple_clpc *apple_clpc_find_locked(const struct device_node *np)
 
 	lockdep_assert_held(&apple_clpc_clients_lock);
 	list_for_each_entry(clpc, &apple_clpc_providers, list)
-		if (clpc->dev->of_node == np)
+		if (np && clpc->dev->of_node == np)
 			return clpc;
 
 	return NULL;
@@ -1212,6 +1224,7 @@ static void apple_clpc_ane_detach(struct apple_clpc_ane *ane)
 		return;
 	spin_lock_irqsave(&ane->lock, flags);
 	ane->wake = NULL;
+	WRITE_ONCE(ane->duty_permille, APPLE_CLPC_ANE_DUTY_FULL);
 	ane->dpe_reg = NULL;
 	ane->ps_reg = NULL;
 	spin_unlock_irqrestore(&ane->lock, flags);
@@ -1647,6 +1660,17 @@ static void apple_clpc_seed_wake(struct apple_clpc *clpc)
 	}
 }
 
+/*
+ * The stall counters are implementation defined system registers: an access is
+ * an undefined instruction on a CPU that lacks them and in a virtual machine,
+ * whatever the CLPC's node says.
+ */
+static bool apple_clpc_wants_memstall(const struct apple_clpc *clpc)
+{
+	return clpc->hw->has_core_memstall && apple_clpc_cpu_has_impdef() &&
+	       READ_ONCE(enable_mem_stall_sampler);
+}
+
 static int apple_clpc_cpu_online(unsigned int cpu, struct hlist_node *node)
 {
 	struct apple_clpc *clpc = hlist_entry_safe(node, struct apple_clpc,
@@ -1656,7 +1680,7 @@ static int apple_clpc_cpu_online(unsigned int cpu, struct hlist_node *node)
 	if (!clpc)
 		return 0;
 
-	if (READ_ONCE(enable_mem_stall_sampler)) {
+	if (apple_clpc_wants_memstall(clpc)) {
 		bool on = true;
 
 		smp_call_function_single(cpu, apple_clpc_stall_enable_ipi, &on, 1);
@@ -2712,202 +2736,148 @@ static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
 	WRITE_ONCE(gpu->cap_level, level);
 }
 
-void apple_clpc_set_thermal_gpu_cap(unsigned int cap_mw, unsigned int level)
+/*
+ * Thermal governor interface. The governor names its CLPC by the node its
+ * apple,clpc phandle points at, as the SMC and PMP report interfaces do: no
+ * pointer survives a call, so either side may unbind at any time. All of these
+ * may sleep and return -ENODEV while @np has no bound CLPC.
+ */
+int apple_clpc_set_thermal_limits(const struct device_node *np,
+				  const struct apple_clpc_thermal_limits *limits)
 {
 	struct apple_clpc *clpc;
 
 	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list) {
-		WRITE_ONCE(clpc->thermal_gpu_cap_mw, cap_mw);
-		WRITE_ONCE(clpc->thermal_gpu_cap_level, level);
-		apple_clpc_publish_gpu_cap(clpc);
-	}
-}
-EXPORT_SYMBOL_GPL(apple_clpc_set_thermal_gpu_cap);
+	clpc = apple_clpc_find_locked(np);
+	if (!clpc)
+		return -ENODEV;
 
-void apple_clpc_set_dram_thermal_limit(unsigned int dram_budget_mw, int pkg_effort)
+	WRITE_ONCE(clpc->thermal_gpu_cap_mw, limits->gpu_cap_mw);
+	WRITE_ONCE(clpc->thermal_gpu_cap_level, limits->gpu_cap_level);
+	apple_clpc_publish_gpu_cap(clpc);
+	WRITE_ONCE(clpc->dcs_cap_state, limits->dcs_cap_state);
+	WRITE_ONCE(clpc->soc_cap_state, limits->soc_cap_state);
+	WRITE_ONCE(clpc->hard_dcs_ceiling, limits->hard_dcs_ceiling);
+	WRITE_ONCE(clpc->ane_thermal_limit, limits->ane_throttled);
+	if (clpc->ane)
+		WRITE_ONCE(clpc->ane->duty_permille,
+			   clamp(limits->ane_duty_permille,
+				 APPLE_CLPC_ANE_DUTY_MIN, APPLE_CLPC_ANE_DUTY_FULL));
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_set_thermal_limits);
+
+static unsigned int apple_clpc_max_state(const struct apple_clpc *clpc,
+					 enum apple_clpc_rail rail)
+{
+	return max_t(unsigned int, clpc->hw->map[rail][APPLE_CLPC_LEVELS - 1],
+		     clpc->hw->gpu[rail]);
+}
+
+/* The states of the DCS and fabric rails, and what each costs where known. */
+int apple_clpc_get_rail_info(const struct device_node *np,
+			     struct apple_clpc_rail_info *info)
 {
 	struct apple_clpc *clpc;
 
 	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list) {
-		WRITE_ONCE(clpc->dram_budget_mw, dram_budget_mw);
-		WRITE_ONCE(clpc->thermal_pkg_effort, pkg_effort);
-	}
-}
-EXPORT_SYMBOL_GPL(apple_clpc_set_dram_thermal_limit);
+	clpc = apple_clpc_find_locked(np);
+	if (!clpc || !clpc->has_pmc)
+		return -ENODEV;
 
-void apple_clpc_set_mem_fabric_limits(unsigned int dcs_cap, unsigned int soc_cap,
-				      bool hard_dcs_ceiling)
+	if (clpc->hw->rail_info)
+		*info = *clpc->hw->rail_info;
+	else
+		memset(info, 0, sizeof(*info));
+	info->dcs_max_state = apple_clpc_max_state(clpc, APPLE_CLPC_DCS);
+	info->soc_max_state = apple_clpc_max_state(clpc, APPLE_CLPC_SOC);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_get_rail_info);
+
+/* The ANE driver's side of apple_clpc_thermal_limits.ane_duty_permille. */
+unsigned int apple_clpc_ane_duty_permille(const struct apple_clpc_ane *ane)
+{
+	return ane ? READ_ONCE(ane->duty_permille) : APPLE_CLPC_ANE_DUTY_FULL;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_ane_duty_permille);
+
+void apple_clpc_ane_get_status(const struct device_node *np, bool *active,
+			       unsigned int *util_permille)
 {
 	struct apple_clpc *clpc;
 
+	*active = false;
+	*util_permille = 0;
 	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list) {
-		WRITE_ONCE(clpc->dcs_cap_state, dcs_cap);
-		WRITE_ONCE(clpc->soc_cap_state, soc_cap);
-		WRITE_ONCE(clpc->hard_dcs_ceiling, hard_dcs_ceiling);
-	}
-}
-EXPORT_SYMBOL_GPL(apple_clpc_set_mem_fabric_limits);
-
-int apple_clpc_get_max_states(unsigned int *dcs_max, unsigned int *soc_max)
-{
-	struct apple_clpc *clpc;
-
-	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list) {
-		unsigned int dm, sm;
-
-		if (!clpc->has_pmc)
-			continue;
-		dm = max_t(unsigned int,
-			   clpc->hw->map[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1],
-			   clpc->hw->gpu[APPLE_CLPC_DCS]);
-		sm = max_t(unsigned int,
-			   clpc->hw->map[APPLE_CLPC_SOC][APPLE_CLPC_LEVELS - 1],
-			   clpc->hw->gpu[APPLE_CLPC_SOC]);
-		if (dcs_max)
-			*dcs_max = dm;
-		if (soc_max)
-			*soc_max = sm;
-		return 0;
-	}
-	return -ENODEV;
-}
-EXPORT_SYMBOL_GPL(apple_clpc_get_max_states);
-
-void apple_clpc_set_ane_thermal_limit(bool throttled)
-{
-	struct apple_clpc *clpc;
-
-	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list)
-		WRITE_ONCE(clpc->ane_thermal_limit, throttled);
-}
-EXPORT_SYMBOL_GPL(apple_clpc_set_ane_thermal_limit);
-
-void apple_clpc_set_ane_duty_permille(unsigned int permille)
-{
-	struct apple_clpc *clpc;
-	unsigned int clamped = clamp_t(unsigned int, permille, 250U, 1000U);
-
-	atomic_set(&apple_clpc_ane_duty, (int)clamped);
-	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list)
-		WRITE_ONCE(clpc->ane_duty_permille, clamped);
-}
-EXPORT_SYMBOL_GPL(apple_clpc_set_ane_duty_permille);
-
-unsigned int apple_clpc_get_ane_duty_permille(void)
-{
-	return (unsigned int)atomic_read(&apple_clpc_ane_duty);
-}
-EXPORT_SYMBOL_GPL(apple_clpc_get_ane_duty_permille);
-
-void apple_clpc_ane_get_status(bool *active, unsigned int *util_permille)
-{
-	struct apple_clpc *clpc;
-	bool act = false;
-	unsigned int util = 0;
-
-	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list) {
-		if (clpc->ane) {
-			unsigned long flags;
-
-			spin_lock_irqsave(&clpc->ane->lock, flags);
-			act = clpc->ane->active;
-			spin_unlock_irqrestore(&clpc->ane->lock, flags);
-			util = READ_ONCE(clpc->ane_util_permille);
-			break;
-		}
-	}
-	if (active)
-		*active = act;
-	if (util_permille)
-		*util_permille = util;
+	clpc = apple_clpc_find_locked(np);
+	if (!clpc || !clpc->ane)
+		return;
+	scoped_guard(spinlock_irqsave, &clpc->ane->lock)
+		*active = clpc->ane->active;
+	*util_permille = READ_ONCE(clpc->ane_util_permille);
 }
 EXPORT_SYMBOL_GPL(apple_clpc_ane_get_status);
 
-unsigned int apple_clpc_get_gpu_power_mw(void)
+unsigned int apple_clpc_get_gpu_power_mw(const struct device_node *np)
 {
 	struct apple_clpc *clpc;
-	unsigned int mw = 0;
 
 	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list) {
-		if (clpc->gpu) {
-			mw = READ_ONCE(clpc->gpu->power_mw);
-			break;
-		}
-	}
-	return mw;
+	clpc = apple_clpc_find_locked(np);
+	return clpc && clpc->gpu ? READ_ONCE(clpc->gpu->power_mw) : 0;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_get_gpu_power_mw);
 
-bool apple_clpc_is_low_power(void)
+bool apple_clpc_is_low_power(const struct device_node *np)
 {
 	struct apple_clpc *clpc;
-	bool low = false;
 
 	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list) {
-		if (READ_ONCE(clpc->low_power)) {
-			low = true;
-			break;
-		}
-	}
-	return low;
+	clpc = apple_clpc_find_locked(np);
+	return clpc && READ_ONCE(clpc->low_power);
 }
 EXPORT_SYMBOL_GPL(apple_clpc_is_low_power);
 
-int apple_clpc_sample_cpu_energy(struct apple_clpc_cpu_energy_snap *snap)
+int apple_clpc_sample_cpu_energy(const struct device_node *np,
+				 struct apple_clpc_cpu_energy_snap *snap)
 {
+	unsigned int i, nr_p = 0, max_cl = 0;
 	struct apple_clpc *clpc;
 
-	if (!snap)
-		return -EINVAL;
 	memset(snap, 0, sizeof(*snap));
 
 	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list) {
-		unsigned int i, nr_p = 0, max_cl = 0;
-		u64 e_ticks = 0, p_ticks = 0;
+	clpc = apple_clpc_find_locked(np);
+	if (!clpc || !clpc->nr_energy_regs || !clpc->energy_pj_per_tick ||
+	    !clpc->energy_map_valid)
+		return -ENODEV;
 
-		if (!clpc->nr_energy_regs || !clpc->energy_pj_per_tick ||
-		    !clpc->energy_map_valid)
-			continue;
+	for (i = 0; i < clpc->nr_energy_regs; i++) {
+		u64 ticks = apple_clpc_read_acc64(clpc->energy_regs[i]) +
+			    apple_clpc_read_acc64(clpc->energy_regs[i] + 8);
+		u8 cl = clpc->energy_cluster[i];
+		u8 flags = clpc->energy_flags[i];
 
-		for (i = 0; i < clpc->nr_energy_regs; i++) {
-			u64 ticks = apple_clpc_read_acc64(clpc->energy_regs[i]) +
-				    apple_clpc_read_acc64(clpc->energy_regs[i] + 8);
-			u8 cl = clpc->energy_cluster[i];
-			u8 flags = clpc->energy_flags[i];
-
-			if (cl < APPLE_CLPC_SNAP_MAX_CLUSTERS) {
-				snap->cluster_ticks[cl] += ticks;
-				if (cl + 1 > max_cl)
-					max_cl = cl + 1;
-			}
-			if (flags & APPLE_CLPC_ENERGY_FLAG_PCLUSTER) {
-				p_ticks += ticks;
-				if (!(flags & APPLE_CLPC_ENERGY_FLAG_CPM) &&
-				    nr_p < APPLE_CLPC_SNAP_MAX_PCORES)
-					snap->pcore_ticks[nr_p++] = ticks;
-			} else {
-				e_ticks += ticks;
-			}
+		if (cl < APPLE_CLPC_SNAP_MAX_CLUSTERS) {
+			snap->cluster_ticks[cl] += ticks;
+			if (cl + 1 > max_cl)
+				max_cl = cl + 1;
 		}
-		snap->e_ticks = e_ticks;
-		snap->p_ticks = p_ticks;
-		snap->timestamp_ns = ktime_get_mono_fast_ns();
-		snap->pj_per_tick = clpc->energy_pj_per_tick;
-		snap->nr_clusters = (u8)max_cl;
-		snap->nr_pcores = (u8)nr_p;
-		return 0;
+		if (flags & APPLE_CLPC_ENERGY_FLAG_PCLUSTER) {
+			snap->p_ticks += ticks;
+			if (!(flags & APPLE_CLPC_ENERGY_FLAG_CPM) &&
+			    nr_p < APPLE_CLPC_SNAP_MAX_PCORES)
+				snap->pcore_ticks[nr_p++] = ticks;
+		} else {
+			snap->e_ticks += ticks;
+		}
 	}
-	return -ENODEV;
+	snap->timestamp_ns = ktime_get_mono_fast_ns();
+	snap->pj_per_tick = clpc->energy_pj_per_tick;
+	snap->nr_clusters = (u8)max_cl;
+	snap->nr_pcores = (u8)nr_p;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_sample_cpu_energy);
 
@@ -2963,75 +2933,63 @@ static void apple_clpc_restore_soc_dpe(struct apple_clpc *clpc)
  * Sample always-on PMGR SOC_DPE hardware energy counters using the
  * SoC-specific descriptor bound from apple,soc-dpe.
  */
-int apple_clpc_sample_soc_dpe(struct apple_clpc_soc_dpe_snap *snap)
+int apple_clpc_sample_soc_dpe(const struct device_node *np,
+			      struct apple_clpc_soc_dpe_snap *snap)
 {
+	const struct apple_soc_dpe_desc *desc;
 	struct apple_clpc *clpc;
+	void __iomem *b;
+	unsigned int i;
 
-	if (!snap)
-		return -EINVAL;
 	memset(snap, 0, sizeof(*snap));
 
 	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list) {
-		const struct apple_soc_dpe_desc *desc = clpc->soc_dpe_desc;
-		void __iomem *b = clpc->soc_dpe_base;
-		unsigned int i;
-
-		if (!desc || !b || !clpc->soc_dpe_ps_reg || !clpc->soc_dpe_pj_per_tick)
-			continue;
-		/* Never touch SOC_DPE MMIO unless PS_SOC_DPE TARGET==0xf && ACTUAL==0xf */
-		if ((readl_relaxed(clpc->soc_dpe_ps_reg) & GENMASK(7, 0)) != GENMASK(7, 0))
-			return -EAGAIN;
-		if (!clpc->soc_dpe_restored)
-			apple_clpc_restore_soc_dpe(clpc);
-		snap->dram_ticks = apple_clpc_read_dpe64(b + desc->off_dram) +
-				   apple_clpc_read_dpe64(b + desc->off_dcs);
-		snap->fabric_ticks = apple_clpc_read_dpe64(b + desc->off_fabric);
-		snap->disp_ticks = apple_clpc_read_dpe64(b + desc->off_disp) +
-				   apple_clpc_read_dpe64(b + desc->off_dispext);
-		for (i = 0; i < desc->nr_media; i++)
-			snap->media_ticks += apple_clpc_read_dpe64(b + desc->off_media[i]);
-		snap->timestamp_ns = ktime_get_mono_fast_ns();
-		snap->pj_per_tick = clpc->soc_dpe_pj_per_tick;
-		return 0;
-	}
-	return -ENODEV;
+	clpc = apple_clpc_find_locked(np);
+	if (!clpc)
+		return -ENODEV;
+	desc = clpc->soc_dpe_desc;
+	b = clpc->soc_dpe_base;
+	if (!desc || !b || !clpc->soc_dpe_ps_reg || !clpc->soc_dpe_pj_per_tick)
+		return -ENODEV;
+	/* Never touch SOC_DPE MMIO unless PS_SOC_DPE TARGET==0xf && ACTUAL==0xf */
+	if ((readl_relaxed(clpc->soc_dpe_ps_reg) & GENMASK(7, 0)) != GENMASK(7, 0))
+		return -EAGAIN;
+	if (!clpc->soc_dpe_restored)
+		apple_clpc_restore_soc_dpe(clpc);
+	snap->dram_ticks = apple_clpc_read_dpe64(b + desc->off_dram) +
+			   apple_clpc_read_dpe64(b + desc->off_dcs);
+	snap->fabric_ticks = apple_clpc_read_dpe64(b + desc->off_fabric);
+	snap->disp_ticks = apple_clpc_read_dpe64(b + desc->off_disp) +
+			   apple_clpc_read_dpe64(b + desc->off_dispext);
+	for (i = 0; i < desc->nr_media; i++)
+		snap->media_ticks += apple_clpc_read_dpe64(b + desc->off_media[i]);
+	snap->timestamp_ns = ktime_get_mono_fast_ns();
+	snap->pj_per_tick = clpc->soc_dpe_pj_per_tick;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_sample_soc_dpe);
 
-int apple_clpc_sample_ane_energy(u64 *ticks, u64 *timestamp_ns, u32 *fj_per_tick)
+int apple_clpc_sample_ane_energy(const struct device_node *np, u64 *ticks,
+				 u64 *timestamp_ns, u32 *fj_per_tick)
 {
+	struct apple_clpc_ane *ane;
 	struct apple_clpc *clpc;
 
-	if (!ticks || !timestamp_ns || !fj_per_tick)
-		return -EINVAL;
-
 	guard(mutex)(&apple_clpc_clients_lock);
-	list_for_each_entry(clpc, &apple_clpc_providers, list) {
-		struct apple_clpc_ane *ane = clpc->ane;
-		unsigned long flags;
-		u64 tot;
-		u32 fj;
-
-		if (!ane)
-			continue;
-		spin_lock_irqsave(&ane->lock, flags);
-		if (!ane->dpe_reg || !ane->ps_reg || !ane->dpe_fj_per_tick) {
-			spin_unlock_irqrestore(&ane->lock, flags);
-			continue;
-		}
+	clpc = apple_clpc_find_locked(np);
+	ane = clpc ? clpc->ane : NULL;
+	if (!ane)
+		return -ENODEV;
+	scoped_guard(spinlock_irqsave, &ane->lock) {
+		if (!ane->dpe_reg || !ane->ps_reg || !ane->dpe_fj_per_tick)
+			return -ENODEV;
 		if (ane->active)
 			apple_clpc_ane_sample_locked(ane);
-		tot = ane->dpe_total;
-		fj = ane->dpe_fj_per_tick;
-		spin_unlock_irqrestore(&ane->lock, flags);
-
-		*ticks = tot;
-		*timestamp_ns = ktime_get_mono_fast_ns();
-		*fj_per_tick = fj;
-		return 0;
+		*ticks = ane->dpe_total;
+		*fj_per_tick = ane->dpe_fj_per_tick;
 	}
-	return -ENODEV;
+	*timestamp_ns = ktime_get_mono_fast_ns();
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_sample_ane_energy);
 
@@ -3991,6 +3949,7 @@ static void apple_clpc_uncore_init(struct apple_clpc *clpc)
 		return;
 
 	for (i = 0; i < count && clpc->nr_uncore_regs < APPLE_CLPC_MAX_CLUSTERS; i += 2) {
+		struct device_node *cpu_np;
 		u64 addr, size;
 		void __iomem *reg;
 
@@ -4007,8 +3966,47 @@ static void apple_clpc_uncore_init(struct apple_clpc *clpc)
 		if (devm_add_action_or_reset(clpc->dev, apple_clpc_cpg_unmap,
 					     (__force void *)reg))
 			continue;
+		cpu_np = of_parse_phandle(np, "apple,cpm-uncore-cpus", i / 2);
+		clpc->uncore_cpu[clpc->nr_uncore_regs] = cpu_np ?
+			of_cpu_node_to_id(cpu_np) : -ENODEV;
+		of_node_put(cpu_np);
 		clpc->uncore_regs[clpc->nr_uncore_regs++] = reg;
 	}
+}
+
+/*
+ * The cluster of uncore block @i, or NULL while its CPUs have no policy.
+ * clpc->clusters is in the order the policies were found, not the blocks'.
+ * Device trees without apple,cpm-uncore-cpus list the blocks by ascending
+ * capacity.
+ */
+static const struct apple_clpc_cluster *
+apple_clpc_uncore_cluster(const struct apple_clpc *clpc, unsigned int i)
+{
+	int cpu = clpc->uncore_cpu[i];
+	unsigned int c, o;
+
+	for (c = 0; c < clpc->nr_clusters; c++) {
+		const struct apple_clpc_cluster *cl = &clpc->clusters[c];
+		unsigned int rank = 0;
+
+		if (cpu >= 0) {
+			if (cpumask_test_cpu(cpu, cl->cpus))
+				return cl;
+			continue;
+		}
+		for (o = 0; o < clpc->nr_clusters; o++) {
+			const struct apple_clpc_cluster *ocl = &clpc->clusters[o];
+
+			if (ocl->capacity_dmips < cl->capacity_dmips ||
+			    (ocl->capacity_dmips == cl->capacity_dmips &&
+			     ocl->policy_cpu < cl->policy_cpu))
+				rank++;
+		}
+		if (rank == i)
+			return cl;
+	}
+	return NULL;
 }
 
 static void apple_clpc_uncore_enable_cluster(struct apple_clpc *clpc, unsigned int i)
@@ -4106,6 +4104,7 @@ static void apple_clpc_uncore_sample(struct apple_clpc *clpc,
 	dt_ms = clamp_t(u64, dt_ms, 1ULL, 200ULL);
 
 	for (i = 0; i < clpc->nr_uncore_regs; i++) {
+		const struct apple_clpc_cluster *cl = apple_clpc_uncore_cluster(clpc, i);
 		void __iomem *base = clpc->uncore_regs[i];
 		u64 ctrl_v = readq_relaxed(base + APPLE_CLPC_UNCORE_CTRL);
 		u64 c0, c1, dc0, dc1;
@@ -4142,7 +4141,7 @@ static void apple_clpc_uncore_sample(struct apple_clpc *clpc,
 				     (s64)(tau + dt_ms)));
 		clpc->uncore_ratio_ppm[i] = filt;
 
-		if (i < clpc->nr_clusters && clpc->clusters[i].busy >= 5U && filt > max_r)
+		if (cl && cl->busy >= 5U && filt > max_r)
 			max_r = filt;
 	}
 
@@ -4330,8 +4329,7 @@ static void apple_clpc_stall_sample_clusters(struct apple_clpc *clpc,
 					     unsigned int max_dcs,
 					     unsigned int max_soc)
 {
-	bool want = clpc->hw->has_core_memstall &&
-		    READ_ONCE(enable_mem_stall_sampler);
+	bool want = apple_clpc_wants_memstall(clpc);
 	u64 now_ns, dt_ms;
 	unsigned int i, cpu;
 
@@ -4349,7 +4347,7 @@ static void apple_clpc_stall_sample_clusters(struct apple_clpc *clpc,
 		struct apple_clpc_cluster *cl = &clpc->clusters[i];
 		struct cpufreq_policy *pol = apple_clpc_cluster_policy_get(cl);
 		u32 cl_khz = 0;
-		u32 max_mem = 0, max_soc = 0, max_coh = 0;
+		u32 mem_ppm = 0, soc_ppm = 0, coh_ppm = 0;
 		bool have_data = false;
 		s64 err, kp, ki, di, out;
 
@@ -4357,8 +4355,13 @@ static void apple_clpc_stall_sample_clusters(struct apple_clpc *clpc,
 			cl_khz = READ_ONCE(pol->cur);
 			cpufreq_cpu_put(pol);
 		}
-		if (!cl_khz)
-			cl_khz = i == 0 ? 1500000U : 2500000U;
+		/* No policy means no online CPU to sample in this cluster. */
+		if (!cl_khz) {
+			clpc->stall_have_data[i] = false;
+			clpc->stall_req[i][APPLE_CLPC_DCS] = 0;
+			clpc->stall_req[i][APPLE_CLPC_SOC] = 0;
+			continue;
+		}
 
 		for_each_cpu(cpu, cl->cpus) {
 			struct apple_clpc_stall_pcpu *p = per_cpu_ptr(&apple_clpc_stall_cpu, cpu);
@@ -4381,13 +4384,13 @@ static void apple_clpc_stall_sample_clusters(struct apple_clpc *clpc,
 				if (cl->busy >= 5U) {
 					unsigned int k;
 
-					if (READ_ONCE(p->mem_ppm) >= max_mem) {
+					if (READ_ONCE(p->mem_ppm) >= mem_ppm) {
 						for (k = 0; k < 5; k++)
 							clpc->stall_raw_d[i][k] = READ_ONCE(p->delta[k]);
 					}
-					max_mem = max(max_mem, READ_ONCE(p->mem_ppm));
-					max_soc = max(max_soc, READ_ONCE(p->soc_ppm));
-					max_coh = max(max_coh, READ_ONCE(p->coh_ppm));
+					mem_ppm = max(mem_ppm, READ_ONCE(p->mem_ppm));
+					soc_ppm = max(soc_ppm, READ_ONCE(p->soc_ppm));
+					coh_ppm = max(coh_ppm, READ_ONCE(p->coh_ppm));
 				}
 			}
 		}
@@ -4396,14 +4399,14 @@ static void apple_clpc_stall_sample_clusters(struct apple_clpc *clpc,
 
 		/* Asymmetric EWMA (tau_up=12ms, tau_dn=48ms) */
 		clpc->stall_mem_ppm[i] = (u32)((s64)clpc->stall_mem_ppm[i] +
-			div_s64(((s64)max_mem - (s64)clpc->stall_mem_ppm[i]) * (s64)dt_ms,
-				(s64)((max_mem > clpc->stall_mem_ppm[i] ? 12U : 48U) + dt_ms)));
+			div_s64(((s64)mem_ppm - (s64)clpc->stall_mem_ppm[i]) * (s64)dt_ms,
+				(s64)((mem_ppm > clpc->stall_mem_ppm[i] ? 12U : 48U) + dt_ms)));
 		clpc->stall_soc_ppm[i] = (u32)((s64)clpc->stall_soc_ppm[i] +
-			div_s64(((s64)max_soc - (s64)clpc->stall_soc_ppm[i]) * (s64)dt_ms,
-				(s64)((max_soc > clpc->stall_soc_ppm[i] ? 12U : 48U) + dt_ms)));
+			div_s64(((s64)soc_ppm - (s64)clpc->stall_soc_ppm[i]) * (s64)dt_ms,
+				(s64)((soc_ppm > clpc->stall_soc_ppm[i] ? 12U : 48U) + dt_ms)));
 		clpc->stall_coh_ppm[i] = (u32)((s64)clpc->stall_coh_ppm[i] +
-			div_s64(((s64)max_coh - (s64)clpc->stall_coh_ppm[i]) * (s64)dt_ms,
-				(s64)((max_coh > clpc->stall_coh_ppm[i] ? 12U : 48U) + dt_ms)));
+			div_s64(((s64)coh_ppm - (s64)clpc->stall_coh_ppm[i]) * (s64)dt_ms,
+				(s64)((coh_ppm > clpc->stall_coh_ppm[i] ? 12U : 48U) + dt_ms)));
 
 		if (!have_data) {
 			clpc->stall_req[i][APPLE_CLPC_DCS] = 0;
@@ -4460,12 +4463,8 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 		unsigned int gpu_dem[APPLE_CLPC_RAILS] = {};
 		unsigned int ane_dem[APPLE_CLPC_RAILS] = {};
 		unsigned int cpu_dem[APPLE_CLPC_MAX_CLUSTERS][APPLE_CLPC_RAILS] = {};
-		unsigned int max_dcs = max_t(unsigned int,
-					     clpc->hw->map[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1],
-					     clpc->hw->gpu[APPLE_CLPC_DCS]);
-		unsigned int max_soc = max_t(unsigned int,
-					     clpc->hw->map[APPLE_CLPC_SOC][APPLE_CLPC_LEVELS - 1],
-					     clpc->hw->gpu[APPLE_CLPC_SOC]);
+		unsigned int max_dcs = apple_clpc_max_state(clpc, APPLE_CLPC_DCS);
+		unsigned int max_soc = apple_clpc_max_state(clpc, APPLE_CLPC_SOC);
 		unsigned int dcs_cap, soc_cap, want_pmc_cap;
 		bool hard_dcs;
 
@@ -4909,7 +4908,7 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 			   READ_ONCE(enable_coh_freq_limit),
 			   clpc->nr_clusters > 0 ? READ_ONCE(clpc->clusters[0].coh_khz) : 0,
 			   clpc->nr_clusters > 1 ? READ_ONCE(clpc->clusters[1].coh_khz) : 0,
-			   READ_ONCE(clpc->ane_duty_permille));
+			   apple_clpc_ane_duty_permille(clpc->ane));
 		seq_printf(s, "mem_stall: en=%u cl0=(have=%u mem=%u soc=%u coh=%u eff=%d/%d -> %u/%u d=%llu,%llu,%llu,%llu,%llu) cl1=(have=%u mem=%u soc=%u coh=%u eff=%d/%d -> %u/%u d=%llu,%llu,%llu,%llu,%llu)\n",
 			   clpc->stall_enabled,
 			   clpc->stall_have_data[0],
@@ -5080,7 +5079,6 @@ static void apple_clpc_stop(void *data)
 		spin_unlock_irqrestore(&clpc->gpu->lock, flags);
 	}
 	apple_clpc_ane_detach(clpc->ane);
-	atomic_set(&apple_clpc_ane_duty, 1000);
 	debugfs_remove_recursive(clpc->debugfs);
 	WRITE_ONCE(clpc->stopped, true);
 	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_OFF);
@@ -5869,6 +5867,7 @@ static int apple_clpc_init_pmc_inputs(struct apple_clpc *clpc, unsigned int *ane
 			return -ENOMEM;
 		kref_init(&clpc->ane->ref);
 		spin_lock_init(&clpc->ane->lock);
+		clpc->ane->duty_permille = APPLE_CLPC_ANE_DUTY_FULL;
 		clpc->ane->dpe_reg = clpc->ane_dpe_reg;
 		clpc->ane->ps_reg = clpc->ane_ps_reg;
 		clpc->ane->dpe_fj_per_tick = clpc->ane_dpe_fj_per_tick;
@@ -6004,8 +6003,6 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	clpc->has_pmc = clpc->pmc && apple_pmc_rail_count(clpc->pmc) > 0;
 	clpc->ane_cpu = -ENODEV;
 	clpc->ane_until = jiffies;
-	clpc->ane_duty_permille = 1000;
-	atomic_set(&apple_clpc_ane_duty, 1000);
 
 	ret = apple_clpc_init_profile(clpc, &has_profile);
 	if (ret)
@@ -6083,7 +6080,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		apple_clpc_cpg_init(clpc);
 		apple_clpc_cpg_keepalive_set(clpc, false, true);
 		apple_clpc_uncore_init(clpc);
-		if (clpc->hw->has_core_memstall) {
+		if (clpc->hw->has_core_memstall && apple_clpc_cpu_has_impdef()) {
 			clpc->stall_pm_nb.notifier_call = apple_clpc_stall_pm_notify;
 			if (!cpu_pm_register_notifier(&clpc->stall_pm_nb))
 				clpc->stall_pm_added = true;
@@ -6234,6 +6231,12 @@ static int apple_clpc_resume(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(apple_clpc_pm_ops, apple_clpc_suspend,
 				apple_clpc_resume);
 
+static const struct apple_clpc_rail_info apple_clpc_t8132_rails = {
+	.dcs_rate_mtps = { 1464, 3072, 4266, 5466, 6400, 7466 },
+	.dcs_power_mw = { 1504, 3712, 5504, 7160, 8488, 10048 },
+	.soc_power_mw = { 1087, 1847, 4161, 4974 },
+};
+
 /*
  * T8132: DCS states 0-5 on rail 0, fabric states 0-3 on rail 1. Step the
  * CPU memory floor by frequency quartile and require three busy samples in
@@ -6278,6 +6281,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 	.has_uncore_sampler = true,
 	.has_core_memstall = true,
 	.fab_mem_sep_max = 3,
+	.rail_info = &apple_clpc_t8132_rails,
 };
 
 /*

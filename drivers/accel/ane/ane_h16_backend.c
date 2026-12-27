@@ -2092,6 +2092,7 @@ static const struct ane_h16_boot_ops ane_h16_ops = {
 	.powered = ane_h16_powered,
 };
 
+static unsigned int ane_h16_duty(void *ctx);
 static void ane_h16_busy(void *ctx, bool busy);
 
 /*
@@ -2645,6 +2646,7 @@ static const struct ane_h16_session_ops ane_h16_session_ops = {
 	.unmap = ane_h16_program_unmap,
 	.log = ane_h16_log,
 	.busy = ane_h16_busy,
+	.duty = ane_h16_duty,
 	.wake = ane_h16_session_wake,
 	.wake_put = ane_h16_wake_put,
 	.hung = ane_h16_hung,
@@ -2790,6 +2792,13 @@ static int ane_h16_attach_perf(struct ane_h16_device *h)
 	dev_info(h->dev, "H16 perf floor attached, held per request (%u ms idle)\n",
 		 ANE_H16_PERF_IDLE_MS);
 	return 0;
+}
+
+static unsigned int ane_h16_duty(void *ctx)
+{
+	struct ane_h16_device *h = ctx;
+
+	return apple_clpc_ane_duty_permille(h->clpc);
 }
 
 static void ane_h16_busy(void *ctx, bool busy)

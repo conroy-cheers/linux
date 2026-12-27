@@ -38,20 +38,22 @@ struct macsmc_battery_telemetry {
 	u32 charger_power_state;	/* CHPS charger power state */
 };
 
+struct device_node;
+
+/* @smc is the SMC's node. May sleep; -ENODEV while it has no bound battery. */
 #if IS_REACHABLE(CONFIG_MACSMC_POWER)
-bool macsmc_battery_is_present(void);
-int macsmc_battery_get_telemetry(struct macsmc_battery_telemetry *out);
-int macsmc_power_set_thermal_charge_limit(bool throttle);
+int macsmc_battery_get_telemetry(const struct device_node *smc,
+				 struct macsmc_battery_telemetry *out);
+int macsmc_power_set_thermal_charge_limit(const struct device_node *smc, bool throttle);
 #else
-static inline bool macsmc_battery_is_present(void)
-{
-	return false;
-}
-static inline int macsmc_battery_get_telemetry(struct macsmc_battery_telemetry *out)
+static inline int macsmc_battery_get_telemetry(const struct device_node *smc,
+					       struct macsmc_battery_telemetry *out)
 {
 	return -ENODEV;
 }
-static inline int macsmc_power_set_thermal_charge_limit(bool throttle)
+
+static inline int macsmc_power_set_thermal_charge_limit(const struct device_node *smc,
+							bool throttle)
 {
 	return -ENODEV;
 }

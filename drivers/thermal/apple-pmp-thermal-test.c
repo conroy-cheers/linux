@@ -87,6 +87,7 @@ static int pmp_test_init(struct kunit *test)
 
 	/* As apple_pmp_thermal_probe() and apple_pmp_thermal_setup() do. */
 	pmp_thermal.sensors = &t->sensors;
+	pmp_thermal.nr_clusters = 2;
 	pmp_thermal.critical = (struct apple_pmp_confirmation) {};
 	pmp_thermal.critical_dumped = false;
 	apple_pmp_power_init(&pmp_thermal.power);
