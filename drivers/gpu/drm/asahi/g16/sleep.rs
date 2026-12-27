@@ -85,29 +85,17 @@ impl Firmware {
             && self.recovery_idle()?)
     }
 
-    /// The run bit and the RTKit handshake, with the firmware's state as it was left. `held`:
-    /// the stop masked the mailbox's receive interrupt, which comes back with the receive path.
-    fn sleep_restart(&mut self, held: bool) -> Result {
-        // Start the next render on each pass slot fresh after the firmware restarts, and the
-        // next compute of every UMA manager left bound from a reloaded record.
+    /// Before the firmware restarts with its state as it was left: starts the next render on each
+    /// pass slot fresh, and the next compute of every UMA manager left bound from a reloaded
+    /// record. Returns what [`Shared::restart_firmware`] needs.
+    fn sleep_restart_begin(&mut self) -> (*mut bindings::apple_rtkit, regs::AscControl) {
         self.pools.invalidate();
         self.slots.restart_compute_uma();
-        self.session.rtkit.warm_restart()?;
-        if held {
-            // SAFETY: The RTKit handle lasts until reboot; the stop masked the interrupt once.
-            unsafe { apple_rtkit_resume_rx(self.session.rtkit.as_raw()) };
-        }
-        let control = self.session.regs.asc_control()?;
-        if held {
-            dev_info!(
-                self.session.dev.as_ref(),
-                "GPU firmware restart: ASC control {:#x} with GFX back on\n",
-                control
-            );
-        }
-        self.session.regs.set_asc_control(control | ASC_RUN)?;
-        regs::mb();
-        self.session.rtkit.boot()?;
+        (self.session.rtkit.as_raw(), self.session.regs.asc.clone())
+    }
+
+    /// Once the restarted firmware has reported in.
+    fn sleep_restart_end(&mut self) {
         if self.session.idle_power_off() {
             match super::channel::devctl_submit(
                 &mut self.session,
@@ -127,7 +115,7 @@ impl Firmware {
                 }
             }
         }
-        Ok(())
+        self.events.invalidate_statistics();
     }
 }
 
@@ -248,16 +236,16 @@ impl Shared {
     }
 
     /// Leaves the stop to the sleep's commit, or with [`SleepStop::Prepare`] stops the firmware
-    /// now. False, with the reason logged, if neither can be.
+    /// now. False, with the reason logged, if neither can be. This allocates and `run_poll` takes
+    /// `state` while it signals fences, so the caller must not hold `state`.
     fn leave_for_commit(
         &self,
-        firmware: &mut Firmware,
+        rtk: *mut bindings::apple_rtkit,
         stop: SleepStop,
         quiet: bool,
         sram: Option<SleepSram>,
     ) -> bool {
         let dev = self.dev.as_raw().cast();
-        let rtk = firmware.session.rtkit.as_raw();
         let (start, save, restore) =
             sram.map_or((0, 0, 0), |r| (r.start as u64, r.save, r.restore));
         // SAFETY: `dev` and RTKit stay live, and `.complete` releases the registration.
@@ -335,32 +323,34 @@ impl Shared {
         self.wait_quiet(now_ns().saturating_add(DRAIN_NS))?;
         self.sleeping.store(true, Ordering::Release);
         self.join_workers();
-        let left = {
-            let mut state = self.state.lock();
-            match state.as_deref_mut() {
-                Some(firmware) => firmware
-                    .sleep_quiet()
-                    .and_then(|quiet| if quiet { Ok(()) } else { Err(EBUSY) })
-                    .and_then(|_| {
-                        if self.leave_for_commit(firmware, stop, quiet, sram) {
-                            if early {
-                                if let Err(error) = self.set_pmp_request(false) {
-                                    let _ = self.sleep_commit_finish();
-                                    self.pmp_request(true);
-                                    return Err(error);
-                                }
-                            }
-                            firmware.power.release_clpc_now();
-                            firmware.events.invalidate_statistics();
-                            self.active_flights.store(0, Ordering::Release);
-                            Ok(())
-                        } else {
-                            Err(EBUSY)
-                        }
-                    }),
-                None => Err(ENODEV),
-            }
+        // Whoever takes `state` from here on sees `sleeping` and publishes nothing, so a quiet
+        // firmware stays quiet once the lock is dropped.
+        let rtk = match self.state.lock().as_deref_mut() {
+            Some(firmware) => match firmware.sleep_quiet() {
+                Ok(true) => Ok(firmware.session.rtkit.as_raw()),
+                Ok(false) => Err(EBUSY),
+                Err(error) => Err(error),
+            },
+            None => Err(ENODEV),
         };
+        let left = rtk.and_then(|rtk| {
+            if !self.leave_for_commit(rtk, stop, quiet, sram) {
+                return Err(EBUSY);
+            }
+            if early {
+                if let Err(error) = self.set_pmp_request(false) {
+                    let _ = self.sleep_commit_finish();
+                    self.pmp_request(true);
+                    return Err(error);
+                }
+            }
+            if let Some(firmware) = self.state.lock().as_deref_mut() {
+                firmware.power.release_clpc_now();
+                firmware.events.invalidate_statistics();
+            }
+            self.active_flights.store(0, Ordering::Release);
+            Ok(())
+        });
         match left {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -385,37 +375,66 @@ impl Shared {
         true
     }
 
+    /// The run bit and the RTKit handshake. `held`: the stop masked the mailbox's receive
+    /// interrupt, which comes back with the receive path. The caller must not hold `state`: this
+    /// waits for RTKit's receive work.
+    fn restart_firmware(
+        &self,
+        rtk: *mut bindings::apple_rtkit,
+        asc: &regs::AscControl,
+        held: bool,
+    ) -> Result {
+        // SAFETY: The RTKit handle lasts until reboot, and `sleeping` keeps others off it.
+        kernel::error::to_result(unsafe { bindings::apple_rtkit_warm_restart(rtk) })?;
+        if held {
+            // SAFETY: As above; the stop masked the interrupt once.
+            unsafe { apple_rtkit_resume_rx(rtk) };
+        }
+        let control = asc.read()?;
+        if held {
+            dev_info!(
+                self.dev.as_ref(),
+                "GPU firmware restart: ASC control {:#x} with GFX back on\n",
+                control
+            );
+        }
+        asc.write(control | ASC_RUN)?;
+        regs::mb();
+        // SAFETY: As above.
+        kernel::error::to_result(unsafe { bindings::apple_rtkit_boot(rtk) })
+    }
+
     /// Raises the domain and restarts the firmware. A failure loses the device. `held`: the
     /// stop was made in `.prepare`, with the mailbox's receive interrupt masked.
     fn sleep_up(self: &Arc<Self>, held: bool, restore_sram: bool) -> Result {
         let started = now_ns();
-        let result = {
-            let mut state = self.state.lock();
-            match state.as_deref_mut() {
-                Some(firmware) if !self.crashed.load(Ordering::Acquire) => {
-                    self.raise_domain().and_then(|_| {
-                        // As macOS: the request once the domain is on, before the firmware's
-                        // mailbox and handshake.
-                        self.pmp_request(true);
-                        if restore_sram {
-                            // The SRAM the stop saved, back before the run bit, as macOS does.
-                            // SAFETY: Writes back what the stop saved, with GFX on.
-                            let ret = unsafe { asahi_g16_sram_restore() };
-                            if ret != 0 {
-                                dev_warn!(
-                                    self.dev.as_ref(),
-                                    "GPU SRAM not written back: {}\n", ret
-                                );
-                            }
-                        }
-                        firmware.sleep_restart(held).map(|()| {
-                            firmware.events.invalidate_statistics();
-                        })
-                    })
-                }
-                _ => self.raise_domain(),
+        let restart = !self.crashed.load(Ordering::Acquire) && self.state.lock().is_some();
+        // Raising the domain maps registers, which allocates, and the restart waits for RTKit's
+        // receive work, which does too, so neither is done under `state` (see
+        // `leave_for_commit`). `sleeping` keeps everyone else away from the firmware meanwhile.
+        let result = self.raise_domain().and_then(|()| {
+            if !restart {
+                return Ok(());
             }
-        };
+            // As macOS: the request once the domain is on, before the firmware's mailbox and
+            // handshake.
+            self.pmp_request(true);
+            if restore_sram {
+                // The SRAM the stop saved, back before the run bit, as macOS does.
+                // SAFETY: Writes back what the stop saved, with GFX on.
+                let ret = unsafe { asahi_g16_sram_restore() };
+                if ret != 0 {
+                    dev_warn!(self.dev.as_ref(), "GPU SRAM not written back: {}\n", ret);
+                }
+            }
+            let begun = self.state.lock().as_deref_mut().map(Firmware::sleep_restart_begin);
+            let (rtk, asc) = begun.ok_or(ENODEV)?;
+            self.restart_firmware(rtk, &asc, held)?;
+            if let Some(firmware) = self.state.lock().as_deref_mut() {
+                firmware.sleep_restart_end();
+            }
+            Ok(())
+        });
         self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
         self.sleeping.store(false, Ordering::Release);
         match result {

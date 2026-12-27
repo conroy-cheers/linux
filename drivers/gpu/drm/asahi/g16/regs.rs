@@ -20,6 +20,7 @@ use kernel::{
     io::{Io, Mmio, MmioRaw, Region},
     platform,
     prelude::*,
+    sync::Arc,
 };
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -228,12 +229,27 @@ impl FaultScan {
     }
 }
 
+/// The ASC control word (`asc + 0x44`). The sleep path keeps a clone, to restart the firmware
+/// without holding `Shared::state`.
+#[derive(Clone)]
+pub(crate) struct AscControl(Arc<Mapping>);
+
+impl AscControl {
+    pub(crate) fn read(&self) -> Result<u32> {
+        self.0.io().try_read32(ASC_CONTROL)
+    }
+
+    pub(crate) fn write(&self, value: u32) -> Result {
+        self.0.io().try_write32(value, ASC_CONTROL)
+    }
+}
+
 /// G16 register access.
 pub(crate) struct Regs {
     /// The shared SGX mapping.
     pub(crate) res: G16Resources,
     /// ASC control (`asc`, 0x4000).
-    asc: Mapping,
+    pub(crate) asc: AscControl,
     /// SGX status window (`sgx + 0xc000`, 0x4000).
     status: Mapping,
     fault_banks: usize,
@@ -267,7 +283,7 @@ impl Regs {
             Mapping::device(r.start() + offset, WINDOW, nonposted)
         };
         Ok(Self {
-            asc: window(c_str!("asc"), 0)?,
+            asc: AscControl(Arc::new(window(c_str!("asc"), 0)?, GFP_KERNEL)?),
             status: window(c_str!("sgx"), SGX_STATUS as u64)?,
             fault_banks: cfg.fault_banks,
             generation: window(c_str!("sgx"), super::hw::HOST_BLOCK)?,
@@ -372,12 +388,12 @@ impl Regs {
 
     /// ASC control word (`asc + 0x44`).
     pub(crate) fn asc_control(&self) -> Result<u32> {
-        self.asc.io().try_read32(ASC_CONTROL)
+        self.asc.read()
     }
 
     /// Writes the ASC control word (`asc + 0x44`).
     pub(crate) fn set_asc_control(&self, value: u32) -> Result {
-        self.asc.io().try_write32(value, ASC_CONTROL)
+        self.asc.write(value)
     }
 
     /// Engine receipts for a running firmware, read only: busy is bit 0 of `C020 | C120`; the
