@@ -12059,6 +12059,23 @@ __bpf_kfunc struct task_struct *scx_bpf_cid_curr(s32 cid, const struct bpf_prog_
 	return rcu_dereference_all(cpu_rq(cpu)->donor);
 }
 
+/*
+ * Out of line so that @tid stays in its argument register in the kfunc itself.
+ * With lockdep the lookup makes clang move it before the first instruction
+ * debug info covers, pahole then leaves the kfunc out of BTF, and none of the
+ * sched_ext kfuncs can be registered.
+ */
+static noinline struct task_struct *scx_tid_to_task(u64 tid)
+{
+	struct sched_ext_entity *scx;
+
+	scx = rhashtable_lookup(&scx_tid_hash, &tid, scx_tid_hash_params);
+	if (!scx)
+		return NULL;
+
+	return container_of(scx, struct task_struct, scx);
+}
+
 /**
  * scx_bpf_tid_to_task - Look up a task by its scx tid
  * @tid: task ID previously read from p->scx.tid
@@ -12070,8 +12087,6 @@ __bpf_kfunc struct task_struct *scx_bpf_cid_curr(s32 cid, const struct bpf_prog_
  */
 __bpf_kfunc struct task_struct *scx_bpf_tid_to_task(u64 tid)
 {
-	struct sched_ext_entity *scx;
-
 	if (!scx_tid_to_task_enabled()) {
 		struct scx_sched *sch = rcu_dereference_all(scx_root);
 
@@ -12080,11 +12095,7 @@ __bpf_kfunc struct task_struct *scx_bpf_tid_to_task(u64 tid)
 		return NULL;
 	}
 
-	scx = rhashtable_lookup(&scx_tid_hash, &tid, scx_tid_hash_params);
-	if (!scx)
-		return NULL;
-
-	return container_of(scx, struct task_struct, scx);
+	return scx_tid_to_task(tid);
 }
 
 u64 __scx_bpf_now(struct rq *rq)
