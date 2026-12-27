@@ -466,7 +466,154 @@ patternProperties:
           penalties under active load, and cleared again when the DCS floor
           returns to 0 or across suspend.
 
+      apple,soc-dpe:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          The SoC's digital power estimator (apple,dpe.yaml), which accounts
+          for the memory, fabric, display and media blocks.
+
+      apple,ane-dpe:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description: The Neural Engine's digital power estimator (apple,dpe.yaml).
+
+      apple,cpm-uncore-regs:
+        $ref: /schemas/types.yaml#/definitions/uint64-matrix
+        minItems: 1
+        maxItems: 8
+        items:
+          items:
+            - description: Physical address of the block
+            - description: Size of the block
+        description:
+          The uncore performance counter block of each CPU cluster's CPM.
+
+      apple,cpm-uncore-cpus:
+        $ref: /schemas/types.yaml#/definitions/phandle-array
+        minItems: 1
+        maxItems: 8
+        items:
+          maxItems: 1
+        description:
+          A CPU of the cluster each apple,cpm-uncore-regs block belongs to.
+          Without it the blocks are in ascending order of the clusters'
+          capacity.
+
+      apple,pkg-sustainable-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          Package power the machine sustains, from the boot loader (ADT
+          pkg-sustainable-power-target).
+
+      apple,pkg-max-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          Highest average package power, from the boot loader (ADT
+          pkg-avg-max-power).
+
+      apple,cpu-max-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          Highest power budget of the CPU clusters.
+
+      apple,gpu-max-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          Highest power budget of the GPU.
+
+      apple,thermal-interval-ms:
+        description: Interval of the CLPC's thermal control loops in macOS.
+
+      apple,pkg-avg-input-tc-ms:
+        description: Input filter time constant of the average package power limiter.
+
+      apple,pkg-avg-pi-q24:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        description: Gains of the average package power limiter in 8.24 fixed point.
+        items:
+          - description: Proportional gain
+          - description: Integral gain
+
+      apple,pkg-lowpeak-input-tc-ms:
+        description: Input filter time constant of the low-peak package power limiter.
+
+      apple,pkg-lowpeak-pi-q24:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        description: Gains of the low-peak package power limiter in 8.24 fixed point.
+        items:
+          - description: Proportional gain
+          - description: Integral gain
+
+      apple,cpu-avg-input-tc-ms:
+        description: Input filter time constant of the average CPU power limiter.
+
+      apple,cpu-avg-pi-q24:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        description: Gains of the average CPU power limiter in 8.24 fixed point.
+        items:
+          - description: Proportional gain
+          - description: Integral gain
+
+      apple,cpu-lowpeak-input-tc-ms:
+        description: Input filter time constant of the low-peak CPU power limiter.
+
+      apple,cpu-lowpeak-pi-q24:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        description: Gains of the low-peak CPU power limiter in 8.24 fixed point.
+        items:
+          - description: Proportional gain
+          - description: Integral gain
+
+      apple,pkg-power-spl:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        description:
+          How a constrained package budget is split between the CPUs and the GPU.
+        items:
+          - description: Package power in milliwatts where the split starts
+          - description: Package power in milliwatts where the split ends
+          - description: CPU share in parts per million
+          - description: GPU share in parts per million
+
+      apple,fabric-mem-separation-max:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 16
+        description:
+          How many states the fabric rail may be below the DCS rail.
+
+      apple,mem-compute-ratio-q16:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        description:
+          Target ratio of memory to compute power in 16.16 fixed point.
+        items:
+          - description: Ratio at low compute power
+          - description: Ratio at high compute power
+
+      apple,cpu-high-e-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        description:
+          Performance cluster power from which work should prefer the
+          efficiency cluster.
+        items:
+          - description: Power in milliwatts below which the preference ends
+          - description: Power in milliwatts above which it starts
+
+      apple,cpu-rot-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        description:
+          Thresholds of the rotation of work among the performance cores.
+        items:
+          - description: Power in milliwatts above which rotation starts
+          - description: Power in milliwatts below which it ends
+          - description: The ADT's cpu-dynamic-core-rotation-mode
+
+      apple,cpu-util-target-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: CPU power target of the utility quality-of-service class.
+
+      apple,cpu-perf-down-tc-ms:
+        description: Time constant of falling CPU performance requests.
+
     dependentRequired:
+      apple,cpm-uncore-cpus: [ 'apple,cpm-uncore-regs' ]
       apple,gpu-busy-memory-states:
         - apple,gpu-busy-permille
       apple,gpu-busy-permille:

@@ -83,6 +83,28 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Report provider whose running state qualifies device-power requests.
 
+  apple,smc:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The SMC whose power rail, skin temperature and battery readings the
+      CPU and GPU power policy on the PMP's sensors uses.
+
+  apple,clpc:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The host performance controller that carries the machine's power
+      calibration and applies the policy's memory, GPU and ANE limits.
+
+  apple,aon-ptd:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The always-on power telemetry with the package power budget and the
+      battery monitor's records.
+
+  apple,pmu-fw:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The mailbox of the main PMU's firmware (apple,pmu-fw.yaml).
+
   apple,board-id:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Board identifier copied by the bootloader.
