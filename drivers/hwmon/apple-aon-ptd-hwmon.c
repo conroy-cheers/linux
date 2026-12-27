@@ -14,6 +14,8 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/limits.h>
+#include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -55,6 +57,8 @@ struct apple_ptd_sample {
 typedef void (*apple_ptd_read_fn)(void *ctx, struct apple_ptd_sample *out);
 
 struct apple_ptd {
+	struct list_head list;
+	const struct device_node *np;
 	void __iomem *battery;
 	void __iomem *budget;
 	void __iomem *btm_wc;
@@ -312,112 +316,59 @@ static int apple_ptd_parse(struct device_node *np, const char *name,
 	return 0;
 }
 
-static DEFINE_MUTEX(apple_ptd_budget_lock);
-static struct apple_ptd *apple_ptd_budget_dev;
+/* Protects the list, and keeps the records mapped while the governor reads. */
+static DEFINE_MUTEX(apple_ptd_list_lock);
+static LIST_HEAD(apple_ptd_list);
 
-static void apple_ptd_budget_unregister(void *data)
+static void apple_ptd_unregister(void *data)
 {
 	struct apple_ptd *ptd = data;
 
-	mutex_lock(&apple_ptd_budget_lock);
-	if (apple_ptd_budget_dev == ptd)
-		apple_ptd_budget_dev = NULL;
-	mutex_unlock(&apple_ptd_budget_lock);
+	guard(mutex)(&apple_ptd_list_lock);
+	list_del(&ptd->list);
+}
+
+static struct apple_ptd *apple_ptd_find_locked(const struct device_node *np)
+{
+	struct apple_ptd *ptd;
+
+	lockdep_assert_held(&apple_ptd_list_lock);
+	list_for_each_entry(ptd, &apple_ptd_list, list)
+		if (np && ptd->np == np)
+			return ptd;
+	return NULL;
 }
 
 /**
  * apple_aon_ptd_read_power_budget_mw() - read firmware package thermal budget
+ * @np: node of the AON-PTD
  * @mw: receives the package thermal budget in milliwatts on success
  *
  * Reads the AON-PTD "2PCR" (RCP2) peek record published by SMC firmware.
  * Return: 0 on success, -ENODEV if no budget record is bound, -ENODATA if
  * the record is invalid/empty, or -EAGAIN if unstable.
  */
-int apple_aon_ptd_read_power_budget_mw(unsigned int *mw)
+int apple_aon_ptd_read_power_budget_mw(const struct device_node *np, unsigned int *mw)
 {
 	struct apple_ptd_sample sample;
+	struct apple_ptd *ptd;
 	u64 uw;
 	int ret;
 
-	if (!mw)
-		return -EINVAL;
-
-	mutex_lock(&apple_ptd_budget_lock);
-	if (!apple_ptd_budget_dev || !apple_ptd_budget_dev->budget) {
-		ret = -ENODEV;
-		goto out;
-	}
-	ret = apple_ptd_stable_read(apple_ptd_peek_budget,
-				    apple_ptd_budget_dev, &sample);
-	if (ret)
-		goto out;
-	ret = apple_ptd_budget_uw(&sample, &uw);
-	if (!ret) {
-		u64 m = uw / 1000ULL;
-
-		*mw = m > UINT_MAX ? UINT_MAX : (unsigned int)m;
-	}
-out:
-	mutex_unlock(&apple_ptd_budget_lock);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(apple_aon_ptd_read_power_budget_mw);
-
-/**
- * apple_aon_ptd_read_battery() - read live AON-PTD "IFtb" battery telemetry
- * @voltage_mv: receives filtered battery voltage in mV
- * @power_mw: receives filtered battery-side power in mW
- *
- * Reads the hardware-updated "IFtb" peek record with zero SMC IPC.
- */
-int apple_aon_ptd_read_battery_full(struct apple_aon_ptd_battery *out)
-{
-	struct apple_ptd_sample sample;
-	long mv = 0, uw = 0;
-	int ret;
-
-	if (!out)
-		return -EINVAL;
-	memset(out, 0, sizeof(*out));
-
-	mutex_lock(&apple_ptd_budget_lock);
-	if (!apple_ptd_budget_dev || !apple_ptd_budget_dev->battery) {
-		ret = -ENODEV;
-		goto out;
-	}
-	ret = apple_ptd_stable_read(apple_ptd_peek, apple_ptd_budget_dev,
-				    &sample);
-	if (ret)
-		goto out;
-	ret = apple_ptd_convert(&sample, hwmon_in, 0, &mv);
-	if (!ret)
-		ret = apple_ptd_convert(&sample, hwmon_power, 0, &uw);
-	if (!ret) {
-		out->voltage_mv = mv > 0 ? (unsigned int)mv : 0;
-		out->power_mw = uw > 0 ? (unsigned int)(uw / 1000L) : 0;
-		out->current_ma = (mv > 0 && uw > 0) ? (unsigned int)(uw / mv) : 0;
-	}
-out:
-	mutex_unlock(&apple_ptd_budget_lock);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(apple_aon_ptd_read_battery_full);
-
-int apple_aon_ptd_read_battery(unsigned int *voltage_mv, unsigned int *power_mw)
-{
-	struct apple_aon_ptd_battery b;
-	int ret;
-
-	if (!voltage_mv || !power_mw)
-		return -EINVAL;
-	ret = apple_aon_ptd_read_battery_full(&b);
+	guard(mutex)(&apple_ptd_list_lock);
+	ptd = apple_ptd_find_locked(np);
+	if (!ptd || !ptd->budget)
+		return -ENODEV;
+	ret = apple_ptd_stable_read(apple_ptd_peek_budget, ptd, &sample);
 	if (ret)
 		return ret;
-	*voltage_mv = b.voltage_mv;
-	*power_mw = b.power_mw;
+	ret = apple_ptd_budget_uw(&sample, &uw);
+	if (ret)
+		return ret;
+	*mw = min_t(u64, div_u64(uw, 1000), UINT_MAX);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(apple_aon_ptd_read_battery);
+EXPORT_SYMBOL_GPL(apple_aon_ptd_read_power_budget_mw);
 
 static int apple_ptd_stable_slots(void __iomem *base, unsigned int nslots,
 				  u32 *words_out)
@@ -454,31 +405,30 @@ static int apple_ptd_sq16_scale(u32 raw, s64 scale)
 
 /**
  * apple_aon_ptd_read_btm() - read Abbey BTM peek records (IFtb, CWtb, 0vtb)
+ * @np: node of the AON-PTD
  * @out: receives filtered battery, worst-case peak/droop, and VddMain telemetry
  *
  * Uses strictly the read-only peek aperture (reg[3], zero side effects, zero
  * SMC IPC), matching AppleBTMAONPMUAgent::readFilterData / readWorstCaseData /
  * readVddMainData.
  */
-int apple_aon_ptd_read_btm(struct apple_aon_ptd_btm *out)
+int apple_aon_ptd_read_btm(const struct device_node *np, struct apple_aon_ptd_btm *out)
 {
+	struct apple_ptd *ptd;
 	u32 w[8];
 	int ret;
 
-	if (!out)
-		return -EINVAL;
 	memset(out, 0, sizeof(*out));
 
-	mutex_lock(&apple_ptd_budget_lock);
-	if (!apple_ptd_budget_dev || !apple_ptd_budget_dev->battery) {
-		ret = -ENODEV;
-		goto out;
-	}
+	guard(mutex)(&apple_ptd_list_lock);
+	ptd = apple_ptd_find_locked(np);
+	if (!ptd || !ptd->battery)
+		return -ENODEV;
 
 	/* IFtb: slot 0 = (filt_mv, filt_i_a), slot 1 = (batt_mv, batt_p_w) */
-	ret = apple_ptd_stable_slots(apple_ptd_budget_dev->battery, 2, w);
+	ret = apple_ptd_stable_slots(ptd->battery, 2, w);
 	if (ret)
-		goto out;
+		return ret;
 	out->filt_mv = w[0] >> 16;
 	out->filt_ma = apple_ptd_sq16_scale(w[1], 1000);
 	out->batt_mv = w[2] >> 16;
@@ -488,14 +438,14 @@ int apple_aon_ptd_read_btm(struct apple_aon_ptd_btm *out)
 	{
 		unsigned int ch;
 
-		for (ch = 0; ch < ARRAY_SIZE(apple_ptd_budget_dev->btm_pi); ch++) {
+		for (ch = 0; ch < ARRAY_SIZE(ptd->btm_pi); ch++) {
 			u32 pi_w[2];
 			int integ;
 			u32 eff;
 
-			if (!apple_ptd_budget_dev->btm_pi[ch])
+			if (!ptd->btm_pi[ch])
 				continue;
-			if (apple_ptd_stable_slots(apple_ptd_budget_dev->btm_pi[ch],
+			if (apple_ptd_stable_slots(ptd->btm_pi[ch],
 						   1, pi_w))
 				continue;
 			/*
@@ -517,9 +467,9 @@ int apple_aon_ptd_read_btm(struct apple_aon_ptd_btm *out)
 	}
 
 	/* CWtb (3 slots): peak I, V@peakI, flags, min V droop, I@minV, flags */
-	if (apple_ptd_budget_dev->btm_wc &&
-	    apple_ptd_budget_dev->btm_wc_slots >= 3 &&
-	    !apple_ptd_stable_slots(apple_ptd_budget_dev->btm_wc, 3, w)) {
+	if (ptd->btm_wc &&
+	    ptd->btm_wc_slots >= 3 &&
+	    !apple_ptd_stable_slots(ptd->btm_wc, 3, w)) {
 		unsigned int min_mv = w[3] >> 16;
 
 		if (min_mv >= 6000 && min_mv <= 30000) {
@@ -532,8 +482,8 @@ int apple_aon_ptd_read_btm(struct apple_aon_ptd_btm *out)
 	}
 
 	/* 0vtb (1 slot): VddMain1 (Q16.16 mV), VddMain2 (Q16.16 mV) */
-	if (apple_ptd_budget_dev->btm_vdd &&
-	    !apple_ptd_stable_slots(apple_ptd_budget_dev->btm_vdd, 1, w)) {
+	if (ptd->btm_vdd &&
+	    !apple_ptd_stable_slots(ptd->btm_vdd, 1, w)) {
 		int v1 = apple_ptd_sq16_scale(w[0], 1);
 		int v2 = apple_ptd_sq16_scale(w[1], 1);
 
@@ -543,9 +493,7 @@ int apple_aon_ptd_read_btm(struct apple_aon_ptd_btm *out)
 			out->vdd_main_2_mv = v2;
 		}
 	}
-out:
-	mutex_unlock(&apple_ptd_budget_lock);
-	return ret;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_aon_ptd_read_btm);
 
@@ -734,10 +682,10 @@ static int apple_ptd_probe(struct platform_device *pdev)
 		return PTR_ERR(hwmon);
 
 	if (has_budget || has_battery) {
-		mutex_lock(&apple_ptd_budget_lock);
-		apple_ptd_budget_dev = ptd;
-		mutex_unlock(&apple_ptd_budget_lock);
-		ret = devm_add_action_or_reset(dev, apple_ptd_budget_unregister, ptd);
+		ptd->np = np;
+		scoped_guard(mutex, &apple_ptd_list_lock)
+			list_add_tail(&ptd->list, &apple_ptd_list);
+		ret = devm_add_action_or_reset(dev, apple_ptd_unregister, ptd);
 		if (ret)
 			return ret;
 	}

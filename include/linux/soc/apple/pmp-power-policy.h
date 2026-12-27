@@ -85,6 +85,7 @@
 
 #define APPLE_PMP_MAX_CLUSTERS			8
 #define APPLE_PMP_MAX_PCORES			32
+#define APPLE_PMP_MAX_RAIL_STATES		16
 
 /*
  * Board- and SoC-independent CLPC / PPM policy calibration.
@@ -103,6 +104,10 @@ struct apple_pmp_policy_cfg {
 	int max_allowed_mw;
 	int cpu_max_mw;
 	int gpu_max_mw;
+	/* A rail reading above this is an error, not a load */
+	unsigned int rail_max_mw;
+	/* The most to believe of the package beyond the CPU and GPU */
+	unsigned int soc_other_max_mw;
 	int lpm_mw;
 	int skin_low_mc;
 	int skin_high_mc;
@@ -144,6 +149,10 @@ struct apple_pmp_policy_cfg {
 	unsigned int dcs_max_state;
 	unsigned int soc_max_state;
 	unsigned int fab_mem_sep_max;
+	/* Per state 0..max_state; all zeroes where the SoC's are not known */
+	unsigned int dcs_rate_mtps[APPLE_PMP_MAX_RAIL_STATES];
+	unsigned int dcs_power_mw[APPLE_PMP_MAX_RAIL_STATES];
+	unsigned int soc_power_mw[APPLE_PMP_MAX_RAIL_STATES];
 	int mem_ratio_low_ppm;
 	int mem_ratio_high_ppm;
 	int fab_ratio_low_ppm;
@@ -165,6 +174,8 @@ static inline struct apple_pmp_policy_cfg apple_pmp_policy_cfg_default(void)
 		.max_allowed_mw = APPLE_PMP_J713_MAX_MW,
 		.cpu_max_mw = APPLE_PMP_CLPC_CPU_MAX_MW,
 		.gpu_max_mw = APPLE_PMP_CLPC_GPU_MAX_MW,
+		.rail_max_mw = 50000,
+		.soc_other_max_mw = 6000,
 		.lpm_mw = 5000,
 		.skin_low_mc = APPLE_PMP_J713_SKIN_LOW_MC,
 		.skin_high_mc = APPLE_PMP_J713_SKIN_HIGH_MC,
@@ -205,7 +216,6 @@ static inline struct apple_pmp_policy_cfg apple_pmp_policy_cfg_default(void)
 		.mem_ratio_high_ppm = 300000,
 		.fab_ratio_low_ppm = 80000,
 		.fab_ratio_high_ppm = 200000,
-		.battery_cells = 3,
 		.batt_cell_floor_mv = 3100,
 		.batt_to_pkg_pct = APPLE_PMP_BATT_TO_PKG_PCT,
 		.has_fan = false,
@@ -308,34 +318,22 @@ static inline bool apple_pmp_float_milli_decode(unsigned int bits,
 	return true;
 }
 
-/* SMC little-endian IEEE binary32 Watts -> mW. Reject NaN/Inf, negative,
- * or >50 W per rail rather than overflowing or interpreting errors as idle.
- */
-static inline bool apple_pmp_power_decode(unsigned int bits, unsigned int *mw)
+/* The battery's place in the policy until its own measurements arrive. */
+static inline void apple_pmp_battery_set_cells(struct apple_pmp_power_policy *s,
+					       unsigned int cells)
 {
-	unsigned int exponent = (bits >> 23) & 255;
-	unsigned long long value;
-
-	if ((bits >> 31) || exponent > 132)
-		return false;
-	if (exponent < 100) {
-		*mw = 0;
-		return true;
-	}
-	value = ((bits & 0x7fffff) | 0x800000ULL) * 1000;
-	value >>= 150 - exponent;
-	if (value > 50000)
-		return false;
-	*mw = value;
-	return true;
+	if (cells == s->cfg.battery_cells && s->batt_vcut_mv)
+		return;
+	s->cfg.battery_cells = cells;
+	s->batt_r_mohm = cells ? cells * 100U + APPLE_PMP_BATT_TRACE_R_MOHM : 0U;
+	s->batt_r0_mohm = cells ? cells * 50U + 40U : 0U;
+	s->batt_vcut_mv = cells * (s->cfg.batt_cell_floor_mv ?: 3100U);
 }
 
 static inline void apple_pmp_power_init_cfg(struct apple_pmp_power_policy *s,
 					    const struct apple_pmp_policy_cfg *cfg)
 {
 	struct apple_pmp_policy_cfg c = cfg ? *cfg : apple_pmp_policy_cfg_default();
-	unsigned int cells = c.battery_cells;
-	unsigned int floor_mv = cells ? (cells * (c.batt_cell_floor_mv ?: 3100U)) : 0U;
 	unsigned int dcs_max = c.dcs_max_state ?: 5U;
 	unsigned int soc_max = c.soc_max_state ?: 3U;
 	unsigned int max_p = c.nr_pcores ?: 4U;
@@ -361,9 +359,6 @@ static inline void apple_pmp_power_init_cfg(struct apple_pmp_power_policy *s,
 		.cpu_frac_ppm = APPLE_PMP_CLPC_SPLIT_INIT_PPM,
 		.rec_p_cores = max_p,
 		.on_ac = true,
-		.batt_r_mohm = cells ? (cells * 100U + APPLE_PMP_BATT_TRACE_R_MOHM) : 0U,
-		.batt_r0_mohm = cells ? (cells * 50U + 40U) : 0U,
-		.batt_vcut_mv = floor_mv,
 		.batt_limit_mw = c.max_allowed_mw,
 		.batt_droop_mw = c.max_allowed_mw,
 		.batt_soc_pct = 100,
@@ -376,6 +371,7 @@ static inline void apple_pmp_power_init_cfg(struct apple_pmp_power_policy *s,
 		.level = {8, 8, 8}, .fault = true,
 		.active = 7,
 	};
+	apple_pmp_battery_set_cells(s, c.battery_cells);
 }
 
 static inline void apple_pmp_power_init(struct apple_pmp_power_policy *s)
@@ -1473,115 +1469,36 @@ static inline void apple_pmp_clpc_pi_step(struct apple_pmp_power_policy *s,
 	s->rec_p_cores = rec_p;
 }
 
-/*
- * AppleT8132CLPC DRAM/Fabric P-state tables & closed-loop limiters
- * (kernelcache.mac16g.macho + DeviceTree.j713ap.adt):
- * - DCS data rates @ 0xfffffe000779f000: 1464, 3072, 4266, 5466, 6400, 7466 MT/s
- * - MemoryPowerMap @ 0xfffffe000779ed20: 1.504, 3.712, 5.504, 7.160, 8.488, 10.048 W
- * - FabricPowerMap @ 0xfffffe000779ed50: 1.087, 1.847, 4.161, 4.974 W
- * - J713 ADT: mem-compute-power-target-low = 0.15, high = 0.30,
- *             fabric-mem-separation-max = 3.
- */
-#define APPLE_PMP_T8132_DCS_MAX_STATE		5U
-#define APPLE_PMP_T8132_SOC_MAX_STATE		3U
+/* Policy defaults for a CLPC node without the machine's own calibration. */
 #define APPLE_PMP_J713_MEM_RATIO_LOW_PPM	150000
 #define APPLE_PMP_J713_MEM_RATIO_HIGH_PPM	300000
 #define APPLE_PMP_J713_FAB_RATIO_LOW_PPM	80000
 #define APPLE_PMP_J713_FAB_RATIO_HIGH_PPM	200000
 #define APPLE_PMP_J713_FAB_MEM_SEP_MAX		3U
 
-/* clpc::memory::DVFManager::updateInternalLimit (0xfffffe0009fd6e90) */
-static inline unsigned int apple_pmp_dcs_state_for_rate_effort(int effort_ppm)
+/*
+ * The highest of a rail's states 0..@max that @effort_ppm of its range covers.
+ * @cost is what each state delivers or draws; without figures for this SoC (all
+ * zeroes) the states count as evenly spaced.
+ */
+static inline unsigned int
+apple_pmp_rail_state(const unsigned int cost[APPLE_PMP_MAX_RAIL_STATES],
+		     unsigned int max, int effort_ppm)
 {
-	static const unsigned int rates[6] = { 1464, 3072, 4266, 5466, 6400, 7466 };
-	unsigned int target, s, best = 0;
+	unsigned long long range;
+	unsigned int s;
 
 	if (effort_ppm <= 0)
 		return 0;
-	if (effort_ppm >= APPLE_PMP_EFFORT_ONE)
-		return APPLE_PMP_T8132_DCS_MAX_STATE;
-	target = 1464U + (unsigned int)(((long long)effort_ppm * (7466LL - 1464LL)) /
-					APPLE_PMP_EFFORT_ONE);
-	for (s = 1; s <= APPLE_PMP_T8132_DCS_MAX_STATE; s++)
-		if (rates[s] <= target)
-			best = s;
-	return best;
-}
-
-/* clpc::memory::DVFManager::setInternalPowerLimit (0xfffffe0009fd6d84) */
-static inline unsigned int apple_pmp_dcs_state_for_power_effort(int effort_ppm)
-{
-	/* Normalized (P[i] - 1.504) / (10.048 - 1.504) in ppm */
-	static const int eff_tbl[6] = { 0, 258427, 468165, 661985, 817416, 1000000 };
-	unsigned int s, best = 0;
-
-	if (effort_ppm <= 0)
-		return 0;
-	if (effort_ppm >= APPLE_PMP_EFFORT_ONE)
-		return APPLE_PMP_T8132_DCS_MAX_STATE;
-	for (s = 1; s <= APPLE_PMP_T8132_DCS_MAX_STATE; s++)
-		if (eff_tbl[s] <= effort_ppm)
-			best = s;
-	return best;
-}
-
-/* clpc::soc::DVFManager::setInternalPowerLimit (0xfffffe0009fd84ac) */
-static inline unsigned int apple_pmp_soc_state_for_power_effort(int effort_ppm)
-{
-	/* Normalized (P[i] - 1.087) / (4.974 - 1.087) in ppm */
-	static const int eff_tbl[4] = { 0, 195524, 790841, 1000000 };
-	unsigned int s, best = 0;
-
-	if (effort_ppm <= 0)
-		return 0;
-	if (effort_ppm >= APPLE_PMP_EFFORT_ONE)
-		return APPLE_PMP_T8132_SOC_MAX_STATE;
-	for (s = 1; s <= APPLE_PMP_T8132_SOC_MAX_STATE; s++)
-		if (eff_tbl[s] <= effort_ppm)
-			best = s;
-	return best;
-}
-
-static inline unsigned int apple_pmp_dcs_state_for_rate_effort_max(int effort_ppm,
-								     unsigned int dcs_max)
-{
-	if (!dcs_max)
-		dcs_max = APPLE_PMP_T8132_DCS_MAX_STATE;
-	if (dcs_max == APPLE_PMP_T8132_DCS_MAX_STATE)
-		return apple_pmp_dcs_state_for_rate_effort(effort_ppm);
-	if (effort_ppm <= 0)
-		return 0;
-	if (effort_ppm >= APPLE_PMP_EFFORT_ONE)
-		return dcs_max;
-	return (unsigned int)(((long long)effort_ppm * dcs_max) / APPLE_PMP_EFFORT_ONE);
-}
-
-static inline unsigned int apple_pmp_dcs_state_for_power_effort_max(int effort_ppm,
-								      unsigned int dcs_max)
-{
-	if (!dcs_max)
-		dcs_max = APPLE_PMP_T8132_DCS_MAX_STATE;
-	if (dcs_max == APPLE_PMP_T8132_DCS_MAX_STATE)
-		return apple_pmp_dcs_state_for_power_effort(effort_ppm);
-	if (effort_ppm <= 0)
-		return 0;
-	if (effort_ppm >= APPLE_PMP_EFFORT_ONE)
-		return dcs_max;
-	return (unsigned int)(((long long)effort_ppm * dcs_max) / APPLE_PMP_EFFORT_ONE);
-}
-
-static inline unsigned int apple_pmp_soc_state_for_power_effort_max(int effort_ppm,
-								      unsigned int soc_max)
-{
-	if (!soc_max)
-		soc_max = APPLE_PMP_T8132_SOC_MAX_STATE;
-	if (soc_max == APPLE_PMP_T8132_SOC_MAX_STATE)
-		return apple_pmp_soc_state_for_power_effort(effort_ppm);
-	if (effort_ppm <= 0)
-		return 0;
-	if (effort_ppm >= APPLE_PMP_EFFORT_ONE)
-		return soc_max;
-	return (unsigned int)(((long long)effort_ppm * soc_max) / APPLE_PMP_EFFORT_ONE);
+	if (effort_ppm >= APPLE_PMP_EFFORT_ONE || max >= APPLE_PMP_MAX_RAIL_STATES)
+		return max;
+	if (cost[max] <= cost[0])
+		return (unsigned long long)effort_ppm * max / APPLE_PMP_EFFORT_ONE;
+	range = (unsigned long long)effort_ppm * (cost[max] - cost[0]);
+	for (s = max; s; s--)
+		if ((cost[s] - cost[0]) * (unsigned long long)APPLE_PMP_EFFORT_ONE <= range)
+			break;
+	return s;
 }
 
 /*
@@ -1596,8 +1513,8 @@ static inline void apple_pmp_mem_fabric_step(struct apple_pmp_power_policy *s,
 					     unsigned int dram_budget_mw)
 {
 	const struct apple_pmp_policy_cfg *cfg = &s->cfg;
-	unsigned int dcs_max = cfg->dcs_max_state ?: APPLE_PMP_T8132_DCS_MAX_STATE;
-	unsigned int soc_max = cfg->soc_max_state ?: APPLE_PMP_T8132_SOC_MAX_STATE;
+	unsigned int dcs_max = cfg->dcs_max_state;
+	unsigned int soc_max = cfg->soc_max_state;
 	unsigned int sep_max = cfg->fab_mem_sep_max ?: APPLE_PMP_J713_FAB_MEM_SEP_MAX;
 	int mem_lo = cfg->mem_ratio_low_ppm ?: APPLE_PMP_J713_MEM_RATIO_LOW_PPM;
 	int mem_hi = cfg->mem_ratio_high_ppm > mem_lo ? cfg->mem_ratio_high_ppm :
@@ -1696,8 +1613,8 @@ static inline void apple_pmp_mem_fabric_step(struct apple_pmp_power_policy *s,
 	lim_1s_eff = s->clpc_pi_active ? s->mem_spl_effort : APPLE_PMP_EFFORT_ONE;
 	comb_eff = inst_eff < lim_1s_eff ? inst_eff : lim_1s_eff;
 
-	dcs_int_cap = apple_pmp_dcs_state_for_rate_effort_max(comb_eff, dcs_max);
-	dcs_pwr_cap = apple_pmp_dcs_state_for_power_effort_max(s->mem_lim_effort, dcs_max);
+	dcs_int_cap = apple_pmp_rail_state(cfg->dcs_rate_mtps, dcs_max, comb_eff);
+	dcs_pwr_cap = apple_pmp_rail_state(cfg->dcs_power_mw, dcs_max, s->mem_lim_effort);
 	dcs_cap = dcs_int_cap < dcs_pwr_cap ? dcs_int_cap : dcs_pwr_cap;
 	/* Keep DCS >= state 1 unless DRAM budget is critically low */
 	if (dcs_cap == 0U && !(dram_budget_mw > 0U && dram_budget_mw <= 6000U))
@@ -1707,7 +1624,7 @@ static inline void apple_pmp_mem_fabric_step(struct apple_pmp_power_policy *s,
 	fab_eff = s->fab_lim_effort;
 	if (lim_1s_eff < fab_eff)
 		fab_eff = lim_1s_eff;
-	soc_cap = apple_pmp_soc_state_for_power_effort_max(fab_eff, soc_max);
+	soc_cap = apple_pmp_rail_state(cfg->soc_power_mw, soc_max, fab_eff);
 	if (soc_cap == 0U && !(dram_budget_mw > 0U && dram_budget_mw <= 6000U) &&
 	    compute_mw >= 3000U)
 		soc_cap = 1U;
@@ -1982,8 +1899,8 @@ static inline void apple_pmp_power_sample_smc(struct apple_pmp_power_policy *s,
 	if (t->pkg_valid && (int)t->pkg_mw > s->total_mw) {
 		int other = (int)t->pkg_mw - s->total_mw;
 
-		if (other > 6000)
-			other = 6000;
+		if (other > (int)cfg->soc_other_max_mw)
+			other = cfg->soc_other_max_mw;
 		s->soc_other_mw = other;
 		s->pkg_rail_mw = s->total_mw + other;
 	} else {

@@ -99,6 +99,7 @@ static int pmp_test_init(struct kunit *test)
 	pmp_test_gpu_pub_ns = 0;
 	pmp_test_gpu_pub_calls = 0;
 	pmp_thermal.sensors = &t->sensors;
+	pmp_thermal.nr_clusters = 2;
 	pmp_thermal.critical = (struct apple_pmp_confirmation) {};
 	pmp_thermal.critical_dumped = false;
 	pmp_thermal.gpu_epoch = 0;

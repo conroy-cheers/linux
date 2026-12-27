@@ -6,12 +6,7 @@
 #include <linux/kconfig.h>
 #include <linux/types.h>
 
-struct apple_aon_ptd_battery {
-	unsigned int voltage_mv;
-	unsigned int power_mw;
-	unsigned int current_ma;
-	u64 irq_count;
-};
+struct device_node;
 
 /*
  * Abbey BTM hardware telemetry decoded from AON-PTD read-only peek records
@@ -41,26 +36,19 @@ struct apple_aon_ptd_btm {
 	int vdd_main_2_mv;
 };
 
+/* @np is the AON-PTD's node. May sleep; -ENODEV while no driver is bound. */
 #if IS_REACHABLE(CONFIG_SENSORS_APPLE_AON_PTD)
-int apple_aon_ptd_read_power_budget_mw(unsigned int *mw);
-int apple_aon_ptd_read_battery(unsigned int *voltage_mv, unsigned int *power_mw);
-int apple_aon_ptd_read_battery_full(struct apple_aon_ptd_battery *out);
-int apple_aon_ptd_read_btm(struct apple_aon_ptd_btm *out);
+int apple_aon_ptd_read_power_budget_mw(const struct device_node *np, unsigned int *mw);
+int apple_aon_ptd_read_btm(const struct device_node *np, struct apple_aon_ptd_btm *out);
 #else
-static inline int apple_aon_ptd_read_power_budget_mw(unsigned int *mw)
+static inline int apple_aon_ptd_read_power_budget_mw(const struct device_node *np,
+						     unsigned int *mw)
 {
 	return -ENODEV;
 }
-static inline int apple_aon_ptd_read_battery(unsigned int *voltage_mv,
-					     unsigned int *power_mw)
-{
-	return -ENODEV;
-}
-static inline int apple_aon_ptd_read_battery_full(struct apple_aon_ptd_battery *out)
-{
-	return -ENODEV;
-}
-static inline int apple_aon_ptd_read_btm(struct apple_aon_ptd_btm *out)
+
+static inline int apple_aon_ptd_read_btm(const struct device_node *np,
+					 struct apple_aon_ptd_btm *out)
 {
 	return -ENODEV;
 }

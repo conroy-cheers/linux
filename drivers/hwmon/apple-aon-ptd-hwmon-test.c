@@ -154,7 +154,10 @@ static void apple_ptd_test_convert(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_ptd_convert(&s, hwmon_power, 0, &v), 0);
 	KUNIT_EXPECT_EQ(test, v, 433502);
 	KUNIT_EXPECT_EQ(test, apple_ptd_convert(&s, hwmon_in, 1, &v), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, apple_ptd_convert(&s, hwmon_curr, 0, &v), -EOPNOTSUPP);
+	/* 433502 uW / 13095 mV */
+	KUNIT_EXPECT_EQ(test, apple_ptd_convert(&s, hwmon_curr, 0, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 33);
+	KUNIT_EXPECT_EQ(test, apple_ptd_convert(&s, hwmon_curr, 1, &v), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, apple_ptd_convert(&s, hwmon_temp, 0, &v), -EOPNOTSUPP);
 }
 

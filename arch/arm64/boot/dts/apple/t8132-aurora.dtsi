@@ -1298,6 +1298,8 @@
  * file without the CPU OPP tables.
  */
 &clpc {
+	/* The clusters of apple,cpm-uncore-regs, in its order. */
+	apple,cpm-uncore-cpus = <&cpu_e0>, <&cpu_p0>;
 	apple,ane-cpu-opp = <&donan_p_opp_2616>;
 };
 

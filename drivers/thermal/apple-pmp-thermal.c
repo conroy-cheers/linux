@@ -47,6 +47,9 @@
 #include "apple-pmp-confirm.h"
 #include "apple-pmp-hold.h"
 
+#define CREATE_TRACE_POINTS
+#include <trace/events/apple_pmp.h>
+
 /* Fast raw protection and ordinary governor regulation have separate clocks.
  * No sysfs read advances either controller. Thresholds remain a development
  * policy, not an inference of Apple's limits from macOS temperature peaks.
@@ -58,6 +61,14 @@
 #define APPLE_PMP_GOVERNOR_NS	100000000ULL
 #define APPLE_PMP_POWER_POLL_MS		500
 #define APPLE_PMP_POWER_ACTIVE_POLL_MS	100
+/*
+ * Every SMC command is bounded on its own, but a sample issues a dozen: stop
+ * asking for the optional ones once a slow SMC has used up this much, so that
+ * the CPU rails that were read still arrive before the budget goes stale.
+ */
+#define APPLE_PMP_SMC_SAMPLE_NS		(1ULL * NSEC_PER_SEC)
+/* Older battery telemetry than this no longer proves that AC is connected. */
+#define APPLE_PMP_BATT_STALE_NS		(5ULL * NSEC_PER_SEC)
 /*
  * J713 ADT /arm-io/pmgr/clpc dual hardware-energy control cadences:
  * - sampling-interval-ms = 4 ms  (16 ms cpu-lowpeak-limiter + per-P-core energy)
@@ -104,8 +115,21 @@ struct apple_pmp_cluster {
 	bool is_p_cluster;
 };
 
+/*
+ * The devices the governor reads and drives, from phandles of the PMP's node.
+ * Any may be NULL or have no driver bound: its interface then says -ENODEV.
+ */
+struct apple_pmp_links {
+	struct device_node *smc;
+	struct device_node *clpc;
+	struct device_node *report;
+	struct device_node *aon_ptd;
+	struct device_node *pmu_fw;
+};
+
 static struct {
 	const struct apple_pmp_sensor_data *sensors;
+	struct apple_pmp_links links;
 	struct thermal_zone_device *zone;
 	struct apple_pmp_cluster clusters[APPLE_PMP_MAX_CLUSTERS];
 	unsigned int nr_clusters;
@@ -118,6 +142,7 @@ static struct {
 	struct apple_pmp_power_policy power;
 	struct delayed_work setup_work;
 	struct delayed_work power_work;
+	struct work_struct board_work; /* see apple_pmp_board_work() */
 	struct hrtimer fast_power_timer;
 	struct work_struct fast_power_work;
 	bool fast_power_armed;
@@ -134,9 +159,8 @@ static struct {
 	unsigned long long fast_power_count;
 	bool ane_active;
 	unsigned int ane_util_permille;
-	bool smc_has_chis, smc_has_buic, smc_has_tb0t, smc_has_b0at, smc_has_b0av;
-	bool smc_has_br1w, smc_has_br2w, smc_has_br3w, smc_has_br0w, smc_has_bcmw;
-	bool smc_has_upoc, smc_has_upof;
+	/* Last battery telemetry, 0 before the first */
+	u64 batt_ns;
 	bool batt_on_ac;
 	int batt_soc_pct, batt_temp_dc;
 	unsigned int batt_smc_mv, batt_smc_r_mohm, batt_cell_min_mv, batt_vcut_mv;
@@ -144,6 +168,9 @@ static struct {
 	unsigned int batt_upo_status, batt_upo_thresh, batt_btrs_pct;
 	bool smc_has_pbat, smc_has_phpb, smc_has_phpm, smc_has_phps;
 	unsigned int smc_pbat_mw, smc_phpb_mw, smc_phpm_mw, smc_phps_mw;
+	/* What the sampler wants of the charger and the backlight. */
+	bool want_chg_throttle;
+	unsigned int want_bl_cap_pct;
 	bool applied_chg_throttle;
 	unsigned int applied_bl_cap_pct;
 	int bl_saved_brightness;
@@ -158,9 +185,6 @@ static struct {
 	bool smc_has_msp0, smc_has_msp1, smc_has_msp2, smc_has_mlmx;
 	unsigned int smc_msp_mw[3], smc_mlmx_mw;
 	int smc_skin_low_mc, smc_skin_high_mc;
-	int smc_hot_low_mc, smc_hot_high_mc;
-	int smc_vent_low_mc, smc_vent_high_mc;
-	int smc_max_low_mc, smc_max_high_mc;
 	u64 clpc_last_ns;
 	u32 clpc_pkg_1s_mw, clpc_pkg_100ms_mw;
 	u32 clpc_cpu_1s_mw, clpc_cpu_100ms_mw;
@@ -222,6 +246,7 @@ static struct {
 	.pmu_effort_ppm = APPLE_PMP_EFFORT_ONE,
 	.batt_btrs_pct = 100,
 	.applied_bl_cap_pct = 100,
+	.want_bl_cap_pct = 100,
 };
 
 /* Read-only cadence diagnostics: reading temperatures must not advance these. */
@@ -239,7 +264,7 @@ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
 	e_mw = pmp_thermal.hw_energy_active ? pmp_thermal.hw_mw[1] : pmp_thermal.rail_mw[1];
 	g_mw = pmp_thermal.hw_energy_active ? pmp_thermal.hw_mw[2] : pmp_thermal.rail_mw[2];
 	return scnprintf(buffer, PAGE_SIZE,
-		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d pkg_rail_mw=%d soc_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d smc_l3=%d skin_mc=%d skin_low_mc=%d skin_high_mc=%d smc_budget_mw=%u smc_p012=%u,%u,%u ptd_budget_mw=%u util_mw=%u bg_mw=%u tpl=%d clpc_pi=%d pkg_eff=%d cpu_eff=%d gpu_eff=%d cpu_lim_mw=%d gpu_lim_mw=%d cpu_frac=%d rec_p=%u dram_th=%d hw_energy=%d fast_ms=%u smc_p_mw=%u smc_e_mw=%u smc_g_mw=%u gpu_cal=%u fast_n=%llu pcore_mw=%u,%u,%u,%u high_e=%d on_ac=%d batt_mv=%u cell_min_mv=%u batt_voc=%u batt_mw=%u batt_r=%u batt_r0=%u batt_lim_mw=%u batt_droop_mw=%u upo=%u/%#x btm_wc_v=%u btm_wc_i=%d btm_vdd=%u btm_rate=%u btm_pi_eff=%u btm_pi_int=%d ane_act=%d ane_util=%u dpe_ane_mw=%u ane_duty=%u pmu_eff=%u dpe_dram_mw=%u dpe_fab_mw=%u dpe_disp_mw=%u dpe_media_mw=%u mem_spl=%d mem_lim=%d fab_lim=%d dcs_cap=%u soc_cap=%u lpm=%d chg_th=%d bl_cap=%u btrs=%u pbat_mw=%u phpb_mw=%u phpm_mw=%u phps_mw=%u\n",
+		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d pkg_rail_mw=%d soc_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d smc_l3=%d skin_mc=%d skin_low_mc=%d skin_high_mc=%d smc_budget_mw=%u smc_p012=%u,%u,%u ptd_budget_mw=%u util_mw=%u bg_mw=%u tpl=%d clpc_pi=%d pkg_eff=%d cpu_eff=%d gpu_eff=%d cpu_lim_mw=%d gpu_lim_mw=%d cpu_frac=%d rec_p=%u dram_th=%d hw_energy=%d fast_ms=%u smc_p_mw=%u smc_e_mw=%u smc_g_mw=%u gpu_cal=%u fast_n=%llu pcore_mw=%u,%u,%u,%u high_e=%d on_ac=%d batt_mv=%u cell_min_mv=%u batt_voc=%u batt_mw=%u batt_r=%u batt_r0=%u batt_lim_mw=%u batt_droop_mw=%u upo=%u/%#x btm_wc_v=%u btm_wc_i=%d btm_vdd=%u btm_rate=%u btm_pi_eff=%u btm_pi_int=%d ane_act=%d ane_util=%u dpe_ane_mw=%u ane_duty=%u pmu_eff=%u dpe_dram_mw=%u dpe_fab_mw=%u dpe_disp_mw=%u dpe_media_mw=%u mem_spl=%d mem_lim=%d fab_lim=%d dcs_cap=%u soc_cap=%u lpm=%d chg_th=%d bl_cap=%u btrs=%u pbat_mw=%u phpb_mw=%u phpm_mw=%u phps_mw=%u batt_age_ms=%lld\n",
 		p->last_ns, p_mw, e_mw, g_mw, p->total_mw, p->pkg_rail_mw, p->soc_other_mw,
 		p->sustainable_mw,
 		p->allowed_mw, p->credit_mj, p->filtered_mc,
@@ -275,7 +300,9 @@ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
 		pmp_thermal.applied_chg_throttle, pmp_thermal.applied_bl_cap_pct,
 		pmp_thermal.batt_btrs_pct,
 		pmp_thermal.smc_pbat_mw, pmp_thermal.smc_phpb_mw,
-		pmp_thermal.smc_phpm_mw, pmp_thermal.smc_phps_mw);
+		pmp_thermal.smc_phpm_mw, pmp_thermal.smc_phps_mw,
+		pmp_thermal.batt_ns ?
+		(s64)div_u64(ktime_get_ns() - pmp_thermal.batt_ns, NSEC_PER_MSEC) : -1LL);
 }
 static const struct kernel_param_ops apple_pmp_power_status_ops = {
 	.get = apple_pmp_power_status,
@@ -328,45 +355,52 @@ static bool apple_pmp_compat_suffix(const struct device_node *np,
 	return false;
 }
 
-static struct device_node *apple_pmp_find_smc_node(void)
+/*
+ * The available node that @prop of the PMP's node points at. Device trees from
+ * before the phandles have exactly one candidate, whose compatible is @compat
+ * or ends in @suffix.
+ */
+static struct device_node *apple_pmp_find_link(const struct device_node *pmp,
+					       const char *prop, const char *compat,
+					       const char *suffix)
 {
 	struct device_node *np;
 
-	if (pmp_thermal.sensors && pmp_thermal.sensors->dev &&
-	    pmp_thermal.sensors->dev->of_node) {
-		np = of_parse_phandle(pmp_thermal.sensors->dev->of_node,
-				      "apple,smc", 0);
-		if (np) {
-			if (of_device_is_available(np))
-				return np;
-			of_node_put(np);
-		}
-	}
-	np = of_find_compatible_node(NULL, NULL, "apple,smc");
-	if (np && of_device_is_available(np))
-		return np;
-	of_node_put(np);
-	for_each_node_with_property(np, "compatible") {
-		if (!of_device_is_available(np))
-			continue;
-		if (apple_pmp_compat_suffix(np, "apple,", "-smc"))
+	if (of_property_present(pmp, prop)) {
+		np = of_parse_phandle(pmp, prop, 0);
+		if (np && of_device_is_available(np))
 			return np;
+		of_node_put(np);
+		return NULL;
 	}
+	for_each_node_with_property(np, "compatible")
+		if (of_device_is_available(np) &&
+		    (of_device_is_compatible(np, compat) ||
+		     apple_pmp_compat_suffix(np, "apple,", suffix)))
+			return np;
 	return NULL;
 }
 
-static struct device_node *apple_pmp_find_clpc_node(void)
+static void apple_pmp_put_links(struct apple_pmp_links *links)
 {
-	struct device_node *np;
+	of_node_put(links->smc);
+	of_node_put(links->clpc);
+	of_node_put(links->report);
+	of_node_put(links->aon_ptd);
+	of_node_put(links->pmu_fw);
+	*links = (struct apple_pmp_links) {};
+}
 
-	for_each_node_with_property(np, "compatible") {
-		if (!of_device_is_available(np))
-			continue;
-		if (of_device_is_compatible(np, "apple,clpc") ||
-		    apple_pmp_compat_suffix(np, "apple,", "-clpc"))
-			return np;
-	}
-	return NULL;
+static void apple_pmp_get_links(struct apple_pmp_links *links,
+				const struct device_node *pmp)
+{
+	apple_pmp_put_links(links);
+	links->smc = apple_pmp_find_link(pmp, "apple,smc", "apple,smc", "-smc");
+	links->clpc = apple_pmp_find_link(pmp, "apple,clpc", "apple,clpc", "-clpc");
+	links->report = apple_pmp_find_link(pmp, "apple,pmp-report",
+					    "apple,t6000-pmp-v2-report", "-pmp-v2-report");
+	links->aon_ptd = apple_pmp_find_link(pmp, "apple,aon-ptd", "apple,aon-ptd", "-aon-ptd");
+	links->pmu_fw = apple_pmp_find_link(pmp, "apple,pmu-fw", "apple,pmu-fw", "-pmu-fw");
 }
 
 static const smc_key apple_pmp_power_keys[] = {
@@ -385,11 +419,13 @@ static bool apple_pmp_smc_key_is(struct apple_smc *smc, smc_key key,
 }
 
 static bool apple_pmp_smc_read_flt_milli(struct apple_smc *smc, smc_key key,
-					 unsigned int max_milli,
+					 u64 deadline, unsigned int max_milli,
 					 unsigned int *out)
 {
 	__le32 bits;
 
+	if (ktime_get_ns() > deadline)
+		return false;
 	if (apple_smc_read(smc, key, &bits, sizeof(bits)) != sizeof(bits))
 		return false;
 	return apple_pmp_float_milli_decode(le32_to_cpu(bits), max_milli, out);
@@ -398,7 +434,8 @@ static bool apple_pmp_smc_read_flt_milli(struct apple_smc *smc, smc_key key,
 static int apple_pmp_power_read_rails(unsigned int mw[3],
 				      struct apple_pmp_smc_thermal *th)
 {
-	struct device_node *np;
+	const struct apple_pmp_policy_cfg *cfg = &pmp_thermal.power.cfg;
+	u64 deadline = ktime_get_ns() + APPLE_PMP_SMC_SAMPLE_NS;
 	struct platform_device *pdev;
 	struct device *dev;
 	struct apple_smc *smc;
@@ -406,11 +443,9 @@ static int apple_pmp_power_read_rails(unsigned int mw[3],
 	int ret = -EPROBE_DEFER;
 
 	memset(th, 0, sizeof(*th));
-	np = apple_pmp_find_smc_node();
-	if (!np)
+	if (!pmp_thermal.links.smc)
 		return -ENODEV;
-	pdev = of_find_device_by_node(np);
-	of_node_put(np);
+	pdev = of_find_device_by_node(pmp_thermal.links.smc);
 	if (!pdev)
 		return -EPROBE_DEFER;
 	dev = &pdev->dev;
@@ -445,7 +480,7 @@ static int apple_pmp_power_read_rails(unsigned int mw[3],
 				goto out;
 			}
 		}
-		/* Optional J713 SMC Layer 3 thermal telemetry & targets. */
+		/* Optional SMC thermal telemetry and targets. */
 		pmp_thermal.smc_has_tvs0 =
 			apple_pmp_smc_key_is(smc, SMC_KEY(TVS0), _SMC_KEY("flt "), 4);
 		pmp_thermal.smc_has_tvs1 =
@@ -472,59 +507,17 @@ static int apple_pmp_power_read_rails(unsigned int mw[3],
 			apple_pmp_smc_key_is(smc, SMC_KEY(PHPM), _SMC_KEY("flt "), 4);
 		pmp_thermal.smc_has_phps =
 			apple_pmp_smc_key_is(smc, SMC_KEY(PHPS), _SMC_KEY("flt "), 4);
-		pmp_thermal.smc_has_chis =
-			apple_pmp_smc_key_is(smc, SMC_KEY(CHIS), _SMC_KEY("ui32"), 4);
-		pmp_thermal.smc_has_buic =
-			apple_pmp_smc_key_is(smc, SMC_KEY(BUIC), _SMC_KEY("ui8 "), 1);
-		pmp_thermal.smc_has_tb0t =
-			apple_pmp_smc_key_is(smc, SMC_KEY(TB0T), _SMC_KEY("flt "), 4);
-		pmp_thermal.smc_has_b0at =
-			apple_pmp_smc_key_is(smc, SMC_KEY(B0AT), _SMC_KEY("ui16"), 2);
-		pmp_thermal.smc_has_b0av =
-			apple_pmp_smc_key_is(smc, SMC_KEY(B0AV), _SMC_KEY("ui16"), 2);
-		pmp_thermal.smc_has_br1w =
-			apple_pmp_smc_key_is(smc, SMC_KEY(BR1W), _SMC_KEY("ui16"), 2);
-		pmp_thermal.smc_has_br2w =
-			apple_pmp_smc_key_is(smc, SMC_KEY(BR2W), _SMC_KEY("ui16"), 2);
-		pmp_thermal.smc_has_br3w =
-			apple_pmp_smc_key_is(smc, SMC_KEY(BR3W), _SMC_KEY("ui16"), 2);
-		pmp_thermal.smc_has_br0w =
-			apple_pmp_smc_key_is(smc, SMC_KEY(BR0W), _SMC_KEY("ui16"), 2);
-		pmp_thermal.smc_has_bcmw =
-			apple_pmp_smc_key_is(smc, SMC_KEY(BCMW), _SMC_KEY("ui16"), 2);
-		pmp_thermal.smc_has_upoc =
-			apple_pmp_smc_key_is(smc, SMC_KEY(UPOC), _SMC_KEY("ui16"), 2);
-		pmp_thermal.smc_has_upof =
-			apple_pmp_smc_key_is(smc, SMC_KEY(UPOF), _SMC_KEY("hex_"), 1);
-		pmp_thermal.smc_skin_low_mc = APPLE_PMP_J713_SKIN_LOW_MC;
-		pmp_thermal.smc_skin_high_mc = APPLE_PMP_J713_SKIN_HIGH_MC;
+		/* 0 leaves the policy on its configured thresholds. */
+		pmp_thermal.smc_skin_low_mc = 0;
+		pmp_thermal.smc_skin_high_mc = 0;
 		if (apple_pmp_smc_key_is(smc, SMC_KEY(mlmS), _SMC_KEY("flt "), 4) &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlmS), 100000, &val) &&
+		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlmS), deadline, 100000, &val) &&
 		    val >= 35000 && val <= 44000)
 			pmp_thermal.smc_skin_low_mc = val;
 		if (apple_pmp_smc_key_is(smc, SMC_KEY(mlMS), _SMC_KEY("flt "), 4) &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlMS), 100000, &val) &&
+		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlMS), deadline, 100000, &val) &&
 		    val >= pmp_thermal.smc_skin_low_mc + 500 && val <= 45000)
 			pmp_thermal.smc_skin_high_mc = val;
-		/* Secondary SMC hotspot/vent/chassis thermal ramp thresholds */
-		if (apple_pmp_smc_key_is(smc, SMC_KEY(mlmH), _SMC_KEY("flt "), 4) &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlmH), 100000, &val))
-			pmp_thermal.smc_hot_low_mc = val;
-		if (apple_pmp_smc_key_is(smc, SMC_KEY(mlMH), _SMC_KEY("flt "), 4) &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlMH), 100000, &val))
-			pmp_thermal.smc_hot_high_mc = val;
-		if (apple_pmp_smc_key_is(smc, SMC_KEY(mlmV), _SMC_KEY("flt "), 4) &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlmV), 100000, &val))
-			pmp_thermal.smc_vent_low_mc = val;
-		if (apple_pmp_smc_key_is(smc, SMC_KEY(mlMV), _SMC_KEY("flt "), 4) &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlMV), 100000, &val))
-			pmp_thermal.smc_vent_high_mc = val;
-		if (apple_pmp_smc_key_is(smc, SMC_KEY(mlmM), _SMC_KEY("flt "), 4) &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlmM), 100000, &val))
-			pmp_thermal.smc_max_low_mc = val;
-		if (apple_pmp_smc_key_is(smc, SMC_KEY(mlMM), _SMC_KEY("flt "), 4) &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlMM), 100000, &val))
-			pmp_thermal.smc_max_high_mc = val;
 		pmp_thermal.validated_smc_gen = smc->bind_gen;
 	}
 	for (i = 0; i < ARRAY_SIZE(apple_pmp_power_keys); i++) {
@@ -538,7 +531,8 @@ static int apple_pmp_power_read_rails(unsigned int mw[3],
 			ret = bytes < 0 ? bytes : -EIO;
 			goto out;
 		}
-		if (!apple_pmp_power_decode(le32_to_cpu(bits), &mw[i])) {
+		if (!apple_pmp_float_milli_decode(le32_to_cpu(bits), cfg->rail_max_mw,
+						  &mw[i])) {
 			pmp_thermal.validated_smc_gen = 0;
 			ret = -ERANGE;
 			goto out;
@@ -550,10 +544,10 @@ static int apple_pmp_power_read_rails(unsigned int mw[3],
 	if (pmp_thermal.smc_has_tvs0 || pmp_thermal.smc_has_tvs1) {
 		unsigned int s0 = 0, s1 = 0;
 		bool v0 = pmp_thermal.smc_has_tvs0 &&
-			  apple_pmp_smc_read_flt_milli(smc, SMC_KEY(TVS0), 120000, &s0) &&
+			  apple_pmp_smc_read_flt_milli(smc, SMC_KEY(TVS0), deadline, 120000, &s0) &&
 			  s0 >= 1000;
 		bool v1 = pmp_thermal.smc_has_tvs1 &&
-			  apple_pmp_smc_read_flt_milli(smc, SMC_KEY(TVS1), 120000, &s1) &&
+			  apple_pmp_smc_read_flt_milli(smc, SMC_KEY(TVS1), deadline, 120000, &s1) &&
 			  s1 >= 1000;
 
 		if (v0 || v1) {
@@ -567,28 +561,28 @@ static int apple_pmp_power_read_rails(unsigned int mw[3],
 		unsigned int budget = 0, b_min = 0;
 
 		if (pmp_thermal.smc_has_mspm &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(msPm), 200000, &budget))
+		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(msPm), deadline, 200000, &budget))
 			b_min = budget;
 		if (pmp_thermal.smc_has_msp0 &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(msP0), 200000, &budget)) {
+		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(msP0), deadline, 200000, &budget)) {
 			WRITE_ONCE(pmp_thermal.smc_msp_mw[0], budget);
 			if (budget >= 3000 && (!b_min || budget < b_min))
 				b_min = budget;
 		}
 		if (pmp_thermal.smc_has_msp1 &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(msP1), 200000, &budget)) {
+		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(msP1), deadline, 200000, &budget)) {
 			WRITE_ONCE(pmp_thermal.smc_msp_mw[1], budget);
 			if (budget >= 3000 && (!b_min || budget < b_min))
 				b_min = budget;
 		}
 		if (pmp_thermal.smc_has_msp2 &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(msP2), 200000, &budget)) {
+		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(msP2), deadline, 200000, &budget)) {
 			WRITE_ONCE(pmp_thermal.smc_msp_mw[2], budget);
 			if (budget >= 3000 && (!b_min || budget < b_min))
 				b_min = budget;
 		}
 		if (pmp_thermal.smc_has_mlmx &&
-		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlmx), 200000, &budget)) {
+		    apple_pmp_smc_read_flt_milli(smc, SMC_KEY(mlmx), deadline, 200000, &budget)) {
 			WRITE_ONCE(pmp_thermal.smc_mlmx_mw, budget);
 			if (budget >= 3000 && (!b_min || budget < b_min))
 				b_min = budget;
@@ -607,7 +601,8 @@ static int apple_pmp_power_read_rails(unsigned int mw[3],
 	if (pmp_thermal.smc_has_pmvc) {
 		unsigned int pmvc_mw = 0;
 
-		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(PMVC), 75000, &pmvc_mw)) {
+		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(PMVC), deadline,
+						 2 * cfg->max_pkg_mw, &pmvc_mw)) {
 			th->pkg_valid = true;
 			th->pkg_mw = pmvc_mw;
 		}
@@ -615,153 +610,26 @@ static int apple_pmp_power_read_rails(unsigned int mw[3],
 	if (pmp_thermal.smc_has_pbat) {
 		unsigned int v = 0;
 
-		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(PBAT), 200000, &v))
+		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(PBAT), deadline, 200000, &v))
 			WRITE_ONCE(pmp_thermal.smc_pbat_mw, v);
 	}
 	if (pmp_thermal.smc_has_phpb) {
 		unsigned int v = 0;
 
-		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(PHPB), 500000, &v))
+		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(PHPB), deadline, 500000, &v))
 			WRITE_ONCE(pmp_thermal.smc_phpb_mw, v);
 	}
 	if (pmp_thermal.smc_has_phpm) {
 		unsigned int v = 0;
 
-		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(PHPM), 500000, &v))
+		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(PHPM), deadline, 500000, &v))
 			WRITE_ONCE(pmp_thermal.smc_phpm_mw, v);
 	}
 	if (pmp_thermal.smc_has_phps) {
 		unsigned int v = 0;
 
-		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(PHPS), 500000, &v))
+		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(PHPS), deadline, 500000, &v))
 			WRITE_ONCE(pmp_thermal.smc_phps_mw, v);
-	}
-	/*
-	 * Prefer unified macsmc-power battery telemetry (includes cached
-	 * 15-point BR00..BR14 RaTable, BITV cutoff, BR1W..BR3W, and BCMW);
-	 * fall back to direct SMC reads if macsmc-power is not bound yet.
-	 */
-	{
-		struct macsmc_battery_telemetry bt;
-
-		if (!macsmc_battery_get_telemetry(&bt)) {
-			WRITE_ONCE(pmp_thermal.batt_on_ac, bt.on_ac);
-			if (bt.num_cells >= 1 && bt.num_cells <= MACSMC_BATT_MAX_CELLS)
-				WRITE_ONCE(pmp_thermal.power.cfg.battery_cells, bt.num_cells);
-			if (bt.soc_pct >= 0 && bt.soc_pct <= 100)
-				WRITE_ONCE(pmp_thermal.batt_soc_pct, bt.soc_pct);
-			WRITE_ONCE(pmp_thermal.batt_temp_dc, bt.temp_dc);
-			if (bt.pack_mv)
-				WRITE_ONCE(pmp_thermal.batt_smc_mv, bt.pack_mv);
-			if (bt.pack_r_mohm >= 30 && bt.pack_r_mohm <= 3600) {
-				unsigned int r_pack = bt.pack_r_mohm +
-						      APPLE_PMP_BATT_TRACE_R_MOHM;
-
-				WRITE_ONCE(pmp_thermal.batt_smc_r_mohm,
-					   clamp(r_pack, (unsigned int)APPLE_PMP_BATT_MIN_R_MOHM,
-						 (unsigned int)(APPLE_PMP_BATT_MAX_R_MOHM * 2U)));
-			}
-			if (bt.cell_min_mv >= 2500 && bt.cell_min_mv <= 4600)
-				WRITE_ONCE(pmp_thermal.batt_cell_min_mv, bt.cell_min_mv);
-			if (bt.vcut_mv >= 7500 && bt.vcut_mv <= 25000)
-				WRITE_ONCE(pmp_thermal.batt_vcut_mv, bt.vcut_mv);
-			WRITE_ONCE(pmp_thermal.batt_upo_count, bt.upo_count);
-			WRITE_ONCE(pmp_thermal.batt_upo_flags, bt.upo_flags);
-			WRITE_ONCE(pmp_thermal.batt_upo_status, bt.upo_status);
-			WRITE_ONCE(pmp_thermal.batt_upo_thresh, bt.upo_thresh);
-			WRITE_ONCE(pmp_thermal.batt_btrs_pct,
-				   (bt.btrs_pct > 0 && bt.btrs_pct <= 100) ? bt.btrs_pct : 100U);
-			if (bt.ra_table_valid) {
-				memcpy(pmp_thermal.batt_ra_table, bt.ra_table_mohm,
-				       sizeof(pmp_thermal.batt_ra_table));
-				WRITE_ONCE(pmp_thermal.batt_ra_valid, true);
-			}
-			ret = 0;
-			goto out;
-		}
-	}
-	if (pmp_thermal.smc_has_chis) {
-		u32 chis = 1;
-
-		if (!apple_smc_read_u32(smc, SMC_KEY(CHIS), &chis))
-			WRITE_ONCE(pmp_thermal.batt_on_ac, chis != 0);
-	}
-	if (pmp_thermal.smc_has_buic) {
-		u8 buic = 100;
-
-		if (!apple_smc_read_u8(smc, SMC_KEY(BUIC), &buic) && buic <= 100)
-			WRITE_ONCE(pmp_thermal.batt_soc_pct, (int)buic);
-	}
-	if (pmp_thermal.smc_has_tb0t) {
-		unsigned int tb0t_mc = 0;
-
-		if (apple_pmp_smc_read_flt_milli(smc, SMC_KEY(TB0T), 90000, &tb0t_mc))
-			WRITE_ONCE(pmp_thermal.batt_temp_dc, (int)(tb0t_mc / 100U));
-	} else if (pmp_thermal.smc_has_b0at) {
-		u16 b0at = 2981;
-
-		/* B0AT is 0.1 Kelvin (2999 = 299.9 K = 26.8 C) */
-		if (!apple_smc_read_u16(smc, SMC_KEY(B0AT), &b0at) &&
-		    b0at >= 2431 && b0at <= 3631)
-			WRITE_ONCE(pmp_thermal.batt_temp_dc, (int)b0at - 2731);
-	}
-	if (pmp_thermal.smc_has_b0av) {
-		u16 b0av = 0;
-
-		if (!apple_smc_read_u16(smc, SMC_KEY(B0AV), &b0av))
-			WRITE_ONCE(pmp_thermal.batt_smc_mv, (unsigned int)b0av);
-	}
-	/*
-	 * 3S pack cell WeightedRa resistance: sum BR1W + BR2W + BR3W (mOhm)
-	 * plus ~60 mOhm MOSFET/PCB/connector trace (fallback 3 * BR0W + 60).
-	 */
-	if (pmp_thermal.smc_has_br1w && pmp_thermal.smc_has_br2w &&
-	    pmp_thermal.smc_has_br3w) {
-		u16 r1 = 0, r2 = 0, r3 = 0;
-
-		if (!apple_smc_read_u16(smc, SMC_KEY(BR1W), &r1) &&
-		    !apple_smc_read_u16(smc, SMC_KEY(BR2W), &r2) &&
-		    !apple_smc_read_u16(smc, SMC_KEY(BR3W), &r3) &&
-		    r1 >= 10 && r1 <= 800 && r2 >= 10 && r2 <= 800 &&
-		    r3 >= 10 && r3 <= 800) {
-			unsigned int r_pack = (unsigned int)r1 + r2 + r3 +
-					      APPLE_PMP_BATT_TRACE_R_MOHM;
-
-			WRITE_ONCE(pmp_thermal.batt_smc_r_mohm,
-				   clamp(r_pack, (unsigned int)APPLE_PMP_BATT_MIN_R_MOHM,
-					 (unsigned int)APPLE_PMP_BATT_MAX_R_MOHM));
-		}
-	} else if (pmp_thermal.smc_has_br0w) {
-		u16 r0 = 0;
-
-		if (!apple_smc_read_u16(smc, SMC_KEY(BR0W), &r0) &&
-		    r0 >= 10 && r0 <= 800) {
-			unsigned int r_pack = (unsigned int)r0 * 3U +
-					      APPLE_PMP_BATT_TRACE_R_MOHM;
-
-			WRITE_ONCE(pmp_thermal.batt_smc_r_mohm,
-				   clamp(r_pack, (unsigned int)APPLE_PMP_BATT_MIN_R_MOHM,
-					 (unsigned int)APPLE_PMP_BATT_MAX_R_MOHM));
-		}
-	}
-	if (pmp_thermal.smc_has_bcmw) {
-		u16 bcmw = 0;
-
-		if (!apple_smc_read_u16(smc, SMC_KEY(BCMW), &bcmw) &&
-		    bcmw >= 2500 && bcmw <= 4600)
-			WRITE_ONCE(pmp_thermal.batt_cell_min_mv, (unsigned int)bcmw);
-	}
-	if (pmp_thermal.smc_has_upoc) {
-		u16 upoc = 0;
-
-		if (!apple_smc_read_u16(smc, SMC_KEY(UPOC), &upoc))
-			WRITE_ONCE(pmp_thermal.batt_upo_count, (unsigned int)upoc);
-	}
-	if (pmp_thermal.smc_has_upof) {
-		u8 upof = 0;
-
-		if (!apple_smc_read_u8(smc, SMC_KEY(UPOF), &upof))
-			WRITE_ONCE(pmp_thermal.batt_upo_flags, (unsigned int)upof);
 	}
 	ret = 0;
 out:
@@ -770,51 +638,16 @@ out:
 	return ret;
 }
 
-#define APPLE_PMP_SCHED_TELEM_VERSION	2U
-
-struct apple_pmp_sched_telem {
-	u32 version;
-	u32 nr_pcores;
-	u32 nr_clusters;
-	u32 p_mw;
-	u32 e_mw;
-	u32 gpu_mw;
-	u32 pkg_mw;
-	u32 util_mw;
-	u32 bg_mw;
-	u32 skin_mc;
-	u32 rec_p_cores;
-	u32 low_power;
-	u32 high_e;
-	u32 pcore_mw[APPLE_PMP_MAX_PCORES];
-};
-
-/*
- * Kernel-direct 4 ms telemetry push hook for sched_ext (scx_apple_clpc BPF fentry).
- * Kept global, noinline, and barrier-guarded so BTF + ftrace always expose it
- * while costing a single nop+ret when no BPF trampoline is attached.
- */
-noinline void apple_pmp_sched_telem_push(const void *data, u32 size);
-noinline void apple_pmp_sched_telem_push(const void *data, u32 size)
-{
-	/*
-	 * Pin both arguments in registers and keep the caller's stack payload
-	 * live in memory so Clang/GCC interprocedural dead-arg / dead-store
-	 * elimination never drops x0/w1 or struct initialization at call sites.
-	 */
-	asm volatile("" : : "r"(data), "r"(size) : "memory");
-}
-EXPORT_SYMBOL_GPL(apple_pmp_sched_telem_push);
-
 static void apple_pmp_fill_sched_telem_locked(struct apple_pmp_sched_telem *out,
 					      bool low_power)
 {
 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
-	unsigned int i, n = min_t(unsigned int, pmp_thermal.nr_pcores ?: 4U,
-				  APPLE_PMP_MAX_PCORES);
+	unsigned int i, n = min_t(unsigned int, pmp_thermal.nr_pcores,
+				  APPLE_PMP_SCHED_TELEM_PCORES);
+
+	BUILD_BUG_ON(APPLE_PMP_SCHED_TELEM_PCORES > APPLE_PMP_MAX_PCORES);
 
 	memset(out, 0, sizeof(*out));
-	out->version = APPLE_PMP_SCHED_TELEM_VERSION;
 	out->nr_pcores = n;
 	out->nr_clusters = pmp_thermal.nr_clusters;
 	out->p_mw = pmp_thermal.hw_energy_active ?
@@ -824,14 +657,51 @@ static void apple_pmp_fill_sched_telem_locked(struct apple_pmp_sched_telem *out,
 	out->gpu_mw = pmp_thermal.hw_energy_active ?
 		      pmp_thermal.hw_mw[2] : pmp_thermal.rail_mw[2];
 	out->pkg_mw = p->ptd_budget_mw ?: (u32)max(p->allowed_mw, 0);
-	out->util_mw = READ_ONCE(pmp_thermal.smc_util_mw);
-	out->bg_mw = READ_ONCE(pmp_thermal.smc_bg_mw);
+	out->util_mw = pmp_thermal.smc_util_mw;
+	out->bg_mw = pmp_thermal.smc_bg_mw;
 	out->skin_mc = (u32)max(p->skin_mc, 0);
 	out->rec_p_cores = p->rec_p_cores ?: n;
 	out->low_power = low_power ? 1U : 0U;
 	out->high_e = p->high_e ? 1U : 0U;
 	for (i = 0; i < n; i++)
 		out->pcore_mw[i] = pmp_thermal.hw_pcore_mw[i];
+}
+
+/* What the policy's last step holds the CLPC's rails, GPU and ANE to. */
+static void apple_pmp_fill_limits_locked(struct apple_clpc_thermal_limits *out)
+{
+	const struct apple_pmp_power_policy *p = &pmp_thermal.power;
+
+	*out = (struct apple_clpc_thermal_limits) {
+		.dcs_cap_state = p->dcs_cap_state,
+		.soc_cap_state = p->soc_cap_state,
+		.hard_dcs_ceiling = pmp_thermal.dram_throttled ||
+				    (p->clpc_pi_active && p->mem_spl_effort < 500000),
+		.ane_throttled = pmp_thermal.dram_throttled ||
+				 (p->clpc_pi_active && p->pkg_effort < 500000) ||
+				 p->ane_duty_permille < 750U,
+		.ane_duty_permille = p->ane_duty_permille,
+	};
+	if (!p->clpc_pi_active)
+		return;
+	if (p->fault) {
+		out->gpu_cap_mw = 1500;
+		out->gpu_cap_level = 8;
+	} else if (p->gpu_limit_mw > 0 && p->gpu_limit_mw < p->cfg.gpu_max_mw) {
+		out->gpu_cap_mw = p->gpu_limit_mw;
+		out->gpu_cap_level = p->level[2];
+	}
+}
+
+/*
+ * Whether AC is known to be connected. A machine whose battery stopped
+ * answering is taken to run from it, which keeps the droop limits in force.
+ */
+static bool apple_pmp_on_ac_locked(u64 now)
+{
+	return pmp_thermal.batt_on_ac &&
+	       (!pmp_thermal.batt_ns ||
+		now - pmp_thermal.batt_ns <= APPLE_PMP_BATT_STALE_NS);
 }
 
 static int apple_pmp_guard(unsigned int level);
@@ -963,6 +833,94 @@ static void apple_pmp_parse_ppm_budgets(const struct apple_pmp_smc_budget *ppm_b
 		*dram_th_out = dram_mw >= 3000 && dram_mw < 60000;
 }
 
+static void apple_pmp_store_battery_locked(const struct macsmc_battery_telemetry *bt)
+{
+	unsigned int cells = bt->num_cells;
+
+	pmp_thermal.batt_ns = ktime_get_ns();
+	pmp_thermal.batt_on_ac = bt->on_ac;
+	if (cells)
+		apple_pmp_battery_set_cells(&pmp_thermal.power, cells);
+	if (bt->soc_pct >= 0 && bt->soc_pct <= 100)
+		pmp_thermal.batt_soc_pct = bt->soc_pct;
+	pmp_thermal.batt_temp_dc = bt->temp_dc;
+	if (bt->pack_mv)
+		pmp_thermal.batt_smc_mv = bt->pack_mv;
+	if (cells && bt->pack_r_mohm >= cells * 10 && bt->pack_r_mohm <= cells * 600)
+		pmp_thermal.batt_smc_r_mohm =
+			max_t(unsigned int, bt->pack_r_mohm + APPLE_PMP_BATT_TRACE_R_MOHM,
+			      APPLE_PMP_BATT_MIN_R_MOHM);
+	if (bt->cell_min_mv >= 2500 && bt->cell_min_mv <= 4600)
+		pmp_thermal.batt_cell_min_mv = bt->cell_min_mv;
+	if (cells && bt->vcut_mv >= cells * 2500 && bt->vcut_mv <= cells * 4200)
+		pmp_thermal.batt_vcut_mv = bt->vcut_mv;
+	pmp_thermal.batt_upo_count = bt->upo_count;
+	pmp_thermal.batt_upo_flags = bt->upo_flags;
+	pmp_thermal.batt_upo_status = bt->upo_status;
+	pmp_thermal.batt_upo_thresh = bt->upo_thresh;
+	pmp_thermal.batt_btrs_pct = bt->btrs_pct && bt->btrs_pct <= 100 ? bt->btrs_pct : 100;
+	if (bt->ra_table_valid) {
+		memcpy(pmp_thermal.batt_ra_table, bt->ra_table_mohm,
+		       sizeof(pmp_thermal.batt_ra_table));
+		pmp_thermal.batt_ra_valid = true;
+	}
+}
+
+/*
+ * Everything the governor asks of other drivers that no CPU or GPU limit waits
+ * for: battery telemetry, the charger, the backlight and the PMU's mailbox.
+ * They take those drivers' locks and dozens of SMC commands, so they have a
+ * work item of their own: if one of them blocks, the samplers and every limit
+ * go on, and the battery's last word on AC expires.
+ */
+static void apple_pmp_board_work(struct work_struct *work)
+{
+	const struct apple_pmp_links *links = &pmp_thermal.links;
+	struct macsmc_battery_telemetry bt;
+	bool have_batt, want_chg, on_ac;
+	unsigned int want_bl, cells, vcut, mw;
+
+	have_batt = !macsmc_battery_get_telemetry(links->smc, &bt);
+	scoped_guard(mutex, &pmp_thermal.lock) {
+		if (have_batt)
+			apple_pmp_store_battery_locked(&bt);
+		on_ac = apple_pmp_on_ac_locked(ktime_get_ns());
+		want_chg = pmp_thermal.want_chg_throttle;
+		want_bl = pmp_thermal.want_bl_cap_pct;
+		cells = pmp_thermal.power.cfg.battery_cells;
+		vcut = pmp_thermal.batt_vcut_mv;
+		mw = pmp_thermal.rail_mw[0] + pmp_thermal.rail_mw[1] + pmp_thermal.rail_mw[2];
+	}
+
+	if (want_chg != pmp_thermal.applied_chg_throttle &&
+	    !macsmc_power_set_thermal_charge_limit(links->smc, want_chg))
+		pmp_thermal.applied_chg_throttle = want_chg;
+	if (want_bl != pmp_thermal.applied_bl_cap_pct ||
+	    (want_bl < 100U && pmp_thermal.bl_cap_active))
+		apple_pmp_apply_backlight_cap(want_bl);
+
+	/*
+	 * The PMU mailbox (config-auto-rate-change-flag and function-btm-vthr in
+	 * the ADT): the J713's firmware has neither, and streams on its own.
+	 */
+	if (READ_ONCE(enable_btm_pmu) || apple_pmu_fw_supports_auto_rate(links->pmu_fw)) {
+		u16 want_rate = !on_ac || mw >= 3000 ? 1 : 10;
+
+		if (want_rate != pmp_thermal.btm_rate_ms &&
+		    !apple_pmu_fw_set_cpms_rate(links->pmu_fw, want_rate))
+			pmp_thermal.btm_rate_ms = want_rate;
+	}
+	if (cells && (READ_ONCE(enable_btm_pmu) ||
+		      apple_pmu_fw_supports_vdd_droop(links->pmu_fw))) {
+		u32 want_droop = clamp_t(u32, vcut ? vcut + cells * 100U : cells * 3100U,
+					 cells * 2700U, cells * 4000U);
+
+		if (want_droop != pmp_thermal.btm_droop_mv &&
+		    !apple_pmu_fw_set_vdd_droop_mv(links->pmu_fw, want_droop))
+			pmp_thermal.btm_droop_mv = want_droop;
+	}
+}
+
 /* SMC transactions never run in the 5 ms raw-protection worker or while its
  * mutex is held. A stalled SMC read expires both CPU/GPU budgets independently.
  */
@@ -972,17 +930,12 @@ static void apple_pmp_power_work(struct work_struct *work)
 	struct apple_pmp_smc_thermal smc_th;
 	unsigned int mw[3] = {}, active = BIT(0) | BIT(1), ptd_mw = 0;
 	unsigned int next_poll_ms = APPLE_PMP_POWER_POLL_MS;
-	unsigned int clpc_gpu_cap_mw = 0, clpc_gpu_cap_lvl = 0;
-	unsigned int raw_gpu_mw = apple_clpc_get_gpu_power_mw();
-	bool low_power = apple_clpc_is_low_power();
+	const struct apple_pmp_links *links = &pmp_thermal.links;
+	unsigned int raw_gpu_mw = apple_clpc_get_gpu_power_mw(links->clpc);
+	bool low_power = apple_clpc_is_low_power(links->clpc);
+	struct apple_clpc_thermal_limits limits;
 	unsigned int dram_mw = 0;
-	unsigned int dcs_cap = APPLE_PMP_T8132_DCS_MAX_STATE;
-	unsigned int soc_cap = APPLE_PMP_T8132_SOC_MAX_STATE;
-	bool hard_dcs_cap = false;
 	bool dram_th = false;
-	unsigned int ane_duty = 1000U;
-	bool want_chg_th = false;
-	unsigned int want_bl_cap = 100U;
 	struct apple_pmp_sched_telem sched_telem;
 	/* Tag the read before sleeping in SMC. A replacement consumer must wait
 	 * for a read started in its own epoch, even if detach/attach was brief.
@@ -996,10 +949,11 @@ static void apple_pmp_power_work(struct work_struct *work)
 	if (!ret) {
 		struct apple_pmp_smc_budget ppm_b;
 
-		if (!apple_pmp_report_read_smc_budget(&ppm_b) && ppm_b.valid)
+		if (!apple_pmp_report_read_smc_budget(links->report, &ppm_b) && ppm_b.valid)
 			apple_pmp_parse_ppm_budgets(&ppm_b, &smc_th, &dram_mw, &dram_th);
 		if (!smc_th.ptd_budget_valid &&
-		    !apple_aon_ptd_read_power_budget_mw(&ptd_mw) && ptd_mw >= 3000) {
+		    !apple_aon_ptd_read_power_budget_mw(links->aon_ptd, &ptd_mw) &&
+		    ptd_mw >= 3000) {
 			smc_th.ptd_budget_valid = true;
 			smc_th.ptd_budget_mw = ptd_mw;
 		}
@@ -1083,7 +1037,7 @@ static void apple_pmp_power_work(struct work_struct *work)
 		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch,
 				      pub ? max(p->level[2], pmp_thermal.guard_level) : 8,
 				      pub ? p->last_ns : 0);
-			if (!ret && !held && !p->fault) {
+		if (!ret && !held && !p->fault) {
 			u64 dt_ms = pmp_thermal.clpc_last_ns ?
 				    min_t(u64, div_u64(now - pmp_thermal.clpc_last_ns, 1000000ULL),
 					  5000ULL) : 500ULL;
@@ -1152,7 +1106,7 @@ static void apple_pmp_power_work(struct work_struct *work)
 			clpc_tel.cpu_1s_mw = pmp_thermal.clpc_cpu_1s_mw;
 			clpc_tel.cpu_100ms_mw = pmp_thermal.clpc_cpu_100ms_mw;
 			clpc_tel.pkg_limit_mw = max(p->allowed_mw, 0);
-			apple_pmp_report_write_clpc_telemetry(&clpc_tel);
+			apple_pmp_report_write_clpc_telemetry(links->report, &clpc_tel);
 		}
 		if (p->clpc_pi_active && pmp_thermal.ready && pmp_thermal.enabled)
 			apple_pmp_guard(pmp_thermal.guard_level);
@@ -1167,29 +1121,13 @@ static void apple_pmp_power_work(struct work_struct *work)
 					   pmp_thermal.dpe_ane_mw ?:
 					   (pmp_thermal.ane_util_permille * 3U),
 					   dram_th);
-		apple_pmp_thermal_mitigator_step(p,
-						 READ_ONCE(pmp_thermal.batt_on_ac),
+		apple_pmp_thermal_mitigator_step(p, apple_pmp_on_ac_locked(now),
 						 p->skin_mc, p->tpl,
-						 READ_ONCE(pmp_thermal.batt_soc_pct));
-		dcs_cap = p->dcs_cap_state;
-		soc_cap = p->soc_cap_state;
-		hard_dcs_cap = dram_th ||
-			       (p->clpc_pi_active && p->mem_spl_effort < 500000);
-		ane_duty = p->ane_duty_permille;
-		want_chg_th = READ_ONCE(enable_thermal_charger_limit) &&
-			      !p->unbudgeted && p->thermal_chg_throttled;
-		want_bl_cap = (READ_ONCE(enable_thermal_backlight_cap) && !p->unbudgeted) ?
-			      p->thermal_bl_cap_pct : 100U;
-		if (p->clpc_pi_active) {
-			if (p->fault) {
-				clpc_gpu_cap_mw = 1500;
-				clpc_gpu_cap_lvl = 8;
-			} else if (p->gpu_limit_mw > 0 &&
-				   p->gpu_limit_mw < APPLE_PMP_CLPC_GPU_MAX_MW) {
-				clpc_gpu_cap_mw = (unsigned int)p->gpu_limit_mw;
-				clpc_gpu_cap_lvl = p->level[2];
-			}
-		}
+						 pmp_thermal.batt_soc_pct);
+		pmp_thermal.want_chg_throttle = READ_ONCE(enable_thermal_charger_limit) &&
+						!p->unbudgeted && p->thermal_chg_throttled;
+		pmp_thermal.want_bl_cap_pct = READ_ONCE(enable_thermal_backlight_cap) &&
+					      !p->unbudgeted ? p->thermal_bl_cap_pct : 100U;
 		/* Keep SMC anchor at 500 ms when 12 ms hardware energy loop is running */
 		if (!pmp_thermal.hw_energy_active && p->clpc_pi_active && !p->fault &&
 		    (p->pkg_rail_mw >= 1500 || p->total_mw >= 1500 ||
@@ -1200,50 +1138,12 @@ static void apple_pmp_power_work(struct work_struct *work)
 		now, pmp_thermal.cached_mc, mw[0], mw[1], mw[2], p->total_mw,
 		p->sustainable_mw, p->allowed_mw, p->credit_mj,
 		p->level[0], p->level[1], p->level[2], ret);
+	apple_pmp_fill_limits_locked(&limits);
 	apple_pmp_fill_sched_telem_locked(&sched_telem, low_power);
 	mutex_unlock(&pmp_thermal.lock);
-	apple_pmp_sched_telem_push(&sched_telem, sizeof(sched_telem));
-	apple_clpc_set_thermal_gpu_cap(clpc_gpu_cap_mw, clpc_gpu_cap_lvl);
-	apple_clpc_set_mem_fabric_limits(dcs_cap, soc_cap, hard_dcs_cap);
-	apple_clpc_set_ane_duty_permille(ane_duty);
-	if (want_chg_th != pmp_thermal.applied_chg_throttle) {
-		if (!macsmc_power_set_thermal_charge_limit(want_chg_th))
-			pmp_thermal.applied_chg_throttle = want_chg_th;
-	}
-	if (want_bl_cap != pmp_thermal.applied_bl_cap_pct ||
-	    (want_bl_cap < 100U && pmp_thermal.bl_cap_active))
-		apple_pmp_apply_backlight_cap(want_bl_cap);
-	/*
-	 * Abbey PMU firmware mailbox control (AppleBTMAONPMUAgent::configSampling
-	 * / updateVthresold): runs in sleepable workqueue outside pmp_thermal.lock.
-	 * On J713, EDT /btm omits config-auto-rate-change-flag and /ppm omits
-	 * function-btm-vthr, so macOS never sends opcodes 0x04/0x05 (Abbey J713
-	 * firmware replies 0x03) and Abbey streams IFtb + 0mtb/1mtb autonomously.
-	 */
-	if (apple_pmu_fw_available()) {
-		bool do_rate = READ_ONCE(enable_btm_pmu) || apple_pmu_fw_supports_auto_rate();
-		bool do_vthr = READ_ONCE(enable_btm_pmu) || apple_pmu_fw_supports_vdd_droop();
-
-		if (do_rate) {
-			bool on_ac = READ_ONCE(pmp_thermal.batt_on_ac);
-			u16 want_rate = (!on_ac || (mw[0] + mw[1] + mw[2] >= 3000)) ? 1 : 10;
-
-			if (want_rate != pmp_thermal.btm_rate_ms &&
-			    !apple_pmu_fw_set_cpms_rate(want_rate))
-				pmp_thermal.btm_rate_ms = want_rate;
-		}
-		if (do_vthr) {
-			unsigned int cells = READ_ONCE(pmp_thermal.power.cfg.battery_cells) ?: 3U;
-			u32 vcut = READ_ONCE(pmp_thermal.batt_vcut_mv);
-			u32 floor_mv = cells * 3100U;
-			u32 want_droop = clamp_t(u32, vcut ? (vcut + cells * 100U) : floor_mv,
-						 cells * 2700U, cells * 4000U);
-
-			if (want_droop != pmp_thermal.btm_droop_mv &&
-			    !apple_pmu_fw_set_vdd_droop_mv(want_droop))
-				pmp_thermal.btm_droop_mv = want_droop;
-		}
-	}
+	trace_apple_pmp_sched_telem_tp(&sched_telem);
+	apple_clpc_set_thermal_limits(links->clpc, &limits);
+	queue_work(system_dfl_wq, &pmp_thermal.board_work);
 	if (held && start)
 		pr_info_ratelimited("apple-pmp-thermal: CPU rails read zero; holding the last power sample\n");
 	else if (ret && !held)
@@ -1255,15 +1155,15 @@ static void apple_pmp_power_work(struct work_struct *work)
 
 static unsigned int apple_pmp_acc_delta_mw(u64 prev, u64 cur, u64 dt_ns, u32 pj)
 {
-	u64 delta, mw;
+	unsigned int max_mw = pmp_thermal.power.cfg.rail_max_mw;
+	u64 delta;
 
 	if (!dt_ns || !pj || cur < prev)
 		return 0;
 	delta = cur - prev;
 	if (delta > div64_u64(U64_MAX, pj))
-		return 50000;
-	mw = div64_u64(delta * pj, dt_ns);
-	return mw > 50000 ? 50000 : (unsigned int)mw;
+		return max_mw;
+	return min_t(u64, div64_u64(delta * pj, dt_ns), max_mw);
 }
 
 static unsigned int apple_pmp_acc_delta_fj_mw(u64 prev, u64 cur, u64 dt_ns, u32 fj)
@@ -1347,23 +1247,20 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 	struct apple_aon_ptd_btm btm = {};
 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
 	unsigned int raw_gpu_mw, next_ms = APPLE_PMP_FAST_POWER_IDLE_MS;
-	unsigned int clpc_gpu_cap_mw = 0, clpc_gpu_cap_lvl = 0;
-	unsigned int dcs_cap = APPLE_PMP_T8132_DCS_MAX_STATE;
-	unsigned int soc_cap = APPLE_PMP_T8132_SOC_MAX_STATE;
-	bool hard_dcs_cap = false;
-	unsigned int ane_duty = 1000U;
+	const struct apple_pmp_links *links = &pmp_thermal.links;
+	struct apple_clpc_thermal_limits limits;
 	unsigned int batt_mv = 0, batt_mw = 0, ane_util = 0;
 	struct apple_pmp_sched_telem sched_telem;
 	u64 ane_ticks = 0, ane_ts = 0;
 	u32 ane_fj = 0;
 	u32 pmu_eff = APPLE_PMP_EFFORT_ONE;
-	bool stepped_pkg = false, ane_act = false, ane_th = false;
+	bool stepped_pkg = false, ane_act = false;
 	bool batt_ptd_ok = false, soc_nrg_ok = false, dpe_ok = false, ane_dpe_ok = false;
 	bool low_power = false, ppm_b_ok = false, pmu_changed = false;
 	int ret;
 
 	ret = READ_ONCE(enable_hw_energy) ?
-	      apple_clpc_sample_cpu_energy(&snap) : -ENODEV;
+	      apple_clpc_sample_cpu_energy(links->clpc, &snap) : -ENODEV;
 	if (ret) {
 		scoped_guard(mutex, &pmp_thermal.lock) {
 			pmp_thermal.hw_energy_active = false;
@@ -1374,20 +1271,20 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 		apple_pmp_fast_power_rearm(1000);
 		return;
 	}
-	raw_gpu_mw = apple_clpc_get_gpu_power_mw();
-	low_power = apple_clpc_is_low_power();
-	apple_clpc_ane_get_status(&ane_act, &ane_util);
-	batt_ptd_ok = !apple_aon_ptd_read_btm(&btm);
+	raw_gpu_mw = apple_clpc_get_gpu_power_mw(links->clpc);
+	low_power = apple_clpc_is_low_power(links->clpc);
+	apple_clpc_ane_get_status(links->clpc, &ane_act, &ane_util);
+	batt_ptd_ok = !apple_aon_ptd_read_btm(links->aon_ptd, &btm);
 	if (batt_ptd_ok) {
 		batt_mv = btm.batt_mv;
 		batt_mw = btm.batt_mw;
 	}
-	soc_nrg_ok = !apple_pmp_report_read_soc_energy(&soc_nrg);
-	dpe_ok = READ_ONCE(enable_soc_dpe) && !apple_clpc_sample_soc_dpe(&dpe_snap);
+	soc_nrg_ok = !apple_pmp_report_read_soc_energy(links->report, &soc_nrg);
+	dpe_ok = READ_ONCE(enable_soc_dpe) && !apple_clpc_sample_soc_dpe(links->clpc, &dpe_snap);
 	ane_dpe_ok = READ_ONCE(enable_ane_dpe) &&
-		     !apple_clpc_sample_ane_energy(&ane_ticks, &ane_ts, &ane_fj);
-	ppm_b_ok = !apple_pmp_report_read_smc_budget(&ppm_b) && ppm_b.valid;
-	if (apple_pmp_report_read_pmu_effort(&pmu_eff, NULL))
+		     !apple_clpc_sample_ane_energy(links->clpc, &ane_ticks, &ane_ts, &ane_fj);
+	ppm_b_ok = !apple_pmp_report_read_smc_budget(links->report, &ppm_b) && ppm_b.valid;
+	if (apple_pmp_report_read_pmu_effort(links->report, &pmu_eff))
 		pmu_eff = APPLE_PMP_EFFORT_ONE;
 	/*
 	 * Fold Abbey hardware battery-droop PI controller effort ("0mtb"/"1mtb",
@@ -1442,7 +1339,7 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 
 		if (raw_gpu_mw > 0) {
 			pmp_thermal.gpu_fast_seen = true;
-			g_mw = min_t(unsigned int, (raw_gpu_mw * cal) >> 10, 35000U);
+			g_mw = min((raw_gpu_mw * cal) >> 10, p->cfg.rail_max_mw);
 		} else if (pmp_thermal.gpu_fast_seen) {
 			g_mw = 0;
 		} else {
@@ -1537,28 +1434,28 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 
 			/* Battery impedance & droop budget (live AON-PTD + SMC anchor) */
 			{
-				bool on_ac = READ_ONCE(pmp_thermal.batt_on_ac);
+				bool on_ac = apple_pmp_on_ac_locked(now);
 				unsigned int v_mv = batt_ptd_ok ? batt_mv :
-						    READ_ONCE(pmp_thermal.batt_smc_mv);
+						    pmp_thermal.batt_smc_mv;
 				unsigned int b_mw = batt_ptd_ok ? batt_mw :
 						    (pkg_hw[0] + pkg_hw[1] + pkg_hw[2] +
 						     (unsigned int)max(saved_soc, 0));
 
 				p->low_power_mode = low_power;
 				apple_pmp_battery_set_upo(p,
-							  READ_ONCE(pmp_thermal.batt_upo_count),
-							  READ_ONCE(pmp_thermal.batt_upo_flags));
+							  pmp_thermal.batt_upo_count,
+							  pmp_thermal.batt_upo_flags);
 				apple_pmp_battery_set_runtime(p,
-							      READ_ONCE(pmp_thermal.batt_btrs_pct),
-							      READ_ONCE(pmp_thermal.batt_upo_status),
-							      READ_ONCE(pmp_thermal.batt_upo_thresh));
+							      pmp_thermal.batt_btrs_pct,
+							      pmp_thermal.batt_upo_status,
+							      pmp_thermal.batt_upo_thresh);
 				apple_pmp_battery_update(p, now, on_ac, v_mv, b_mw,
-							 READ_ONCE(pmp_thermal.batt_soc_pct),
-							 READ_ONCE(pmp_thermal.batt_temp_dc),
-							 READ_ONCE(pmp_thermal.batt_smc_r_mohm),
-							 READ_ONCE(pmp_thermal.batt_cell_min_mv),
-							 READ_ONCE(pmp_thermal.batt_vcut_mv),
-							 READ_ONCE(pmp_thermal.batt_ra_valid) ?
+							 pmp_thermal.batt_soc_pct,
+							 pmp_thermal.batt_temp_dc,
+							 pmp_thermal.batt_smc_r_mohm,
+							 pmp_thermal.batt_cell_min_mv,
+							 pmp_thermal.batt_vcut_mv,
+							 pmp_thermal.batt_ra_valid ?
 								pmp_thermal.batt_ra_table : NULL);
 				if (batt_ptd_ok && btm.wc_valid)
 					apple_pmp_battery_apply_wc(p, btm.wc_min_mv,
@@ -1627,7 +1524,7 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 					pmp_thermal.dpe_disp_mw = dp;
 					pmp_thermal.dpe_media_mw = md;
 					if (tot > 0 && tot < 15000) {
-						fast_soc_mw = min_t(unsigned int, tot, 6000U);
+						fast_soc_mw = min(tot, p->cfg.soc_other_max_mw);
 						have_dpe = true;
 					}
 				} else if (!dpe_ok) {
@@ -1659,7 +1556,8 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 
 						pmp_thermal.soc_nrg_raw_mw = raw_soc;
 						fast_soc_mw = min_t(unsigned int,
-								    (raw_soc * scal) >> 10, 6000U);
+								    (raw_soc * scal) >> 10,
+								    p->cfg.soc_other_max_mw);
 					}
 				}
 				if (soc_nrg_ok) {
@@ -1670,11 +1568,13 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 					if (ane_hw_mw > 0)
 						fast_soc_mw = min_t(unsigned int,
 								    have_dpe ? (fast_soc_mw + ane_hw_mw) :
-								    max(fast_soc_mw, ane_hw_mw), 12000U);
+								    max(fast_soc_mw, ane_hw_mw),
+								    2 * p->cfg.soc_other_max_mw);
 				} else if (ane_est_mw > 0) {
 					fast_soc_mw = min_t(unsigned int,
 							    have_dpe ? (fast_soc_mw + ane_est_mw) :
-							    max(fast_soc_mw, ane_est_mw), 6000U);
+							    max(fast_soc_mw, ane_est_mw),
+							    p->cfg.soc_other_max_mw);
 				}
 				p->soc_other_mw = (int)fast_soc_mw;
 			}
@@ -1687,11 +1587,6 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 					apple_pmp_gpu_publish(pmp_thermal.sensors,
 							      pmp_thermal.gpu_epoch,
 							      p->level[2], p->last_ns);
-				if (p->gpu_limit_mw > 0 &&
-				    p->gpu_limit_mw < APPLE_PMP_CLPC_GPU_MAX_MW) {
-					clpc_gpu_cap_mw = (unsigned int)p->gpu_limit_mw;
-					clpc_gpu_cap_lvl = p->level[2];
-				}
 				apple_pmp_mem_fabric_step(p, pkg_dt / 1000000ULL,
 							  pkg_hw[0] + pkg_hw[1] + pkg_hw[2],
 							  pmp_thermal.dpe_dram_mw,
@@ -1700,13 +1595,7 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 				apple_pmp_ane_limiter_step(p, pkg_dt / 1000000ULL,
 							   pmp_thermal.dpe_ane_mw ?: ane_est_mw,
 							   pmp_thermal.dram_throttled);
-				dcs_cap = p->dcs_cap_state;
-				soc_cap = p->soc_cap_state;
-				hard_dcs_cap = pmp_thermal.dram_throttled ||
-					       (p->clpc_pi_active && p->mem_spl_effort < 500000);
-				ane_duty = p->ane_duty_permille;
-				ane_th = p->pkg_effort < 500000 || pmp_thermal.dram_throttled ||
-					 ane_duty < 750U;
+				apple_pmp_fill_limits_locked(&limits);
 
 				/* Stream 12 ms CLPC-TO-SMC 5-float telemetry to PMP SRAM (< 1 us) */
 				pmp_thermal.clpc_pkg_1s_mw = max(p->pkg_avg_mw, 0);
@@ -1719,7 +1608,7 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 				clpc_tel.cpu_1s_mw = pmp_thermal.clpc_cpu_1s_mw;
 				clpc_tel.cpu_100ms_mw = pmp_thermal.clpc_cpu_100ms_mw;
 				clpc_tel.pkg_limit_mw = max(p->allowed_mw, 0);
-				apple_pmp_report_write_clpc_telemetry(&clpc_tel);
+				apple_pmp_report_write_clpc_telemetry(links->report, &clpc_tel);
 			}
 			p->soc_other_mw = saved_soc;
 		}
@@ -1741,13 +1630,9 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 	}
 	mutex_unlock(&pmp_thermal.lock);
 
-	apple_pmp_sched_telem_push(&sched_telem, sizeof(sched_telem));
-	if (stepped_pkg) {
-		apple_clpc_set_thermal_gpu_cap(clpc_gpu_cap_mw, clpc_gpu_cap_lvl);
-		apple_clpc_set_mem_fabric_limits(dcs_cap, soc_cap, hard_dcs_cap);
-		apple_clpc_set_ane_thermal_limit(ane_th);
-		apple_clpc_set_ane_duty_permille(ane_duty);
-	}
+	trace_apple_pmp_sched_telem_tp(&sched_telem);
+	if (stepped_pkg)
+		apple_clpc_set_thermal_limits(links->clpc, &limits);
 	apple_pmp_fast_power_rearm(next_ms);
 }
 
@@ -2524,19 +2409,21 @@ static void apple_pmp_thermal_cleanup(void)
 	if (pmp_thermal.power_polling) {
 		apple_pmp_fast_power_stop();
 		cancel_delayed_work_sync(&pmp_thermal.power_work);
+		cancel_work_sync(&pmp_thermal.board_work);
 		pmp_thermal.power_polling = false;
 	}
 	pmp_thermal.hw_energy_active = false;
 	pmp_thermal.hw_snap_valid = false;
 	pmp_thermal.hw_pkg_snap_valid = false;
 	pmp_thermal.gpu_fast_seen = false;
-	apple_clpc_set_thermal_gpu_cap(0, 0);
-	apple_clpc_set_mem_fabric_limits(pmp_thermal.power.cfg.dcs_max_state ?: 5U,
-					 pmp_thermal.power.cfg.soc_max_state ?: 3U, false);
-	apple_clpc_set_ane_thermal_limit(false);
-	apple_clpc_set_ane_duty_permille(1000U);
+	apple_clpc_set_thermal_limits(pmp_thermal.links.clpc,
+				      &(struct apple_clpc_thermal_limits) {
+		.dcs_cap_state = pmp_thermal.power.cfg.dcs_max_state,
+		.soc_cap_state = pmp_thermal.power.cfg.soc_max_state,
+		.ane_duty_permille = APPLE_CLPC_ANE_DUTY_FULL,
+	});
 	if (pmp_thermal.applied_chg_throttle) {
-		macsmc_power_set_thermal_charge_limit(false);
+		macsmc_power_set_thermal_charge_limit(pmp_thermal.links.smc, false);
 		pmp_thermal.applied_chg_throttle = false;
 	}
 	apple_pmp_apply_backlight_cap(100U);
@@ -2576,6 +2463,9 @@ static void apple_pmp_thermal_cleanup(void)
 	pmp_thermal.gpu_published = false;
 	pmp_thermal.sleep_paused_ns = 0;
 	pmp_thermal.setup_paused = false;
+	pmp_thermal.want_chg_throttle = false;
+	pmp_thermal.want_bl_cap_pct = 100U;
+	apple_pmp_put_links(&pmp_thermal.links);
 	pmp_thermal.enabled = false;
 	pmp_thermal.ready = false;
 }
@@ -2735,42 +2625,36 @@ static unsigned int apple_pmp_q24_to_ppm(u32 q24, u64 scale)
 static void apple_pmp_load_dt_cfg(struct apple_pmp_policy_cfg *cfg,
 				  unsigned int nr_pcores, bool has_fan)
 {
-	struct device_node *clpc_np;
-	unsigned int dcs_max = 0, soc_max = 0;
+	const struct device_node *clpc_np = pmp_thermal.links.clpc;
+	struct macsmc_battery_telemetry bt;
+	struct apple_clpc_rail_info rails;
 	u32 val, pair[2], quad[4];
 
 	*cfg = apple_pmp_policy_cfg_default();
-	cfg->nr_pcores = min_t(unsigned int, nr_pcores ?: 4U, APPLE_PMP_MAX_PCORES);
+	cfg->nr_pcores = min_t(unsigned int, nr_pcores, APPLE_PMP_MAX_PCORES);
 	cfg->has_fan = has_fan;
 
-	if (!apple_clpc_get_max_states(&dcs_max, &soc_max)) {
-		if (dcs_max)
-			cfg->dcs_max_state = dcs_max;
-		if (soc_max)
-			cfg->soc_max_state = soc_max;
-	}
-
-	if (!macsmc_battery_is_present()) {
-		/* May still bind later; if SMC has no battery keys, battery_cells stays 0 */
-		struct device_node *smc_np = apple_pmp_find_smc_node();
-
-		if (smc_np) {
-			bool has_batt_prop = of_property_present(smc_np, "apple,battery-cells");
-
-			if (has_batt_prop &&
-			    !of_property_read_u32(smc_np, "apple,battery-cells", &val))
-				cfg->battery_cells = val;
-			of_node_put(smc_np);
-		}
+	if (!apple_clpc_get_rail_info(clpc_np, &rails)) {
+		cfg->dcs_max_state = rails.dcs_max_state;
+		cfg->soc_max_state = rails.soc_max_state;
+		BUILD_BUG_ON(sizeof(cfg->dcs_rate_mtps) != sizeof(rails.dcs_rate_mtps));
+		memcpy(cfg->dcs_rate_mtps, rails.dcs_rate_mtps, sizeof(cfg->dcs_rate_mtps));
+		memcpy(cfg->dcs_power_mw, rails.dcs_power_mw, sizeof(cfg->dcs_power_mw));
+		memcpy(cfg->soc_power_mw, rails.soc_power_mw, sizeof(cfg->soc_power_mw));
 	} else {
-		struct macsmc_battery_telemetry bt;
-
-		if (!macsmc_battery_get_telemetry(&bt) &&
-		    bt.num_cells >= 1 && bt.num_cells <= MACSMC_BATT_MAX_CELLS)
-			cfg->battery_cells = bt.num_cells;
+		pr_warn("apple-pmp-thermal: no memory rails from the CLPC; assuming %u DCS and %u fabric states\n",
+			cfg->dcs_max_state + 1, cfg->soc_max_state + 1);
 	}
 
-	clpc_np = apple_pmp_find_clpc_node();
+	/* The board work follows once the battery's driver has bound. */
+	if (!macsmc_battery_get_telemetry(pmp_thermal.links.smc, &bt))
+		cfg->battery_cells = bt.num_cells;
+	else if (!of_property_read_u32(pmp_thermal.links.smc, "apple,battery-cells", &val))
+		cfg->battery_cells = val;
+
+	/* The boot loader copies these from the machine's own calibration. */
+	if (!of_property_present(clpc_np, "apple,pkg-max-mw"))
+		pr_warn("apple-pmp-thermal: no CLPC calibration in the device tree; using a fanless M4's\n");
 	if (!clpc_np)
 		return;
 
@@ -2778,9 +2662,13 @@ static void apple_pmp_load_dt_cfg(struct apple_pmp_policy_cfg *cfg,
 		cfg->sustainable_mw = (int)val;
 	if (!of_property_read_u32(clpc_np, "apple,pkg-max-mw", &val) && val >= 10000) {
 		cfg->max_pkg_mw = (int)val;
-		if ((int)val > cfg->max_allowed_mw)
-			cfg->max_allowed_mw = (int)val;
+		cfg->max_allowed_mw = (int)val;
+		cfg->rail_max_mw = max(cfg->rail_max_mw, val);
 	}
+	if (!of_property_read_u32(clpc_np, "apple,cpu-max-mw", &val) && val >= 3000)
+		cfg->cpu_max_mw = (int)val;
+	if (!of_property_read_u32(clpc_np, "apple,gpu-max-mw", &val) && val >= 3000)
+		cfg->gpu_max_mw = (int)val;
 	if (!of_property_read_u32(clpc_np, "apple,pkg-avg-input-tc-ms", &val) && val >= 50)
 		cfg->pkg_avg_tc_ms = val;
 	if (!of_property_read_u32(clpc_np, "apple,pkg-lowpeak-input-tc-ms", &val) && val >= 10)
@@ -2825,13 +2713,12 @@ static void apple_pmp_load_dt_cfg(struct apple_pmp_policy_cfg *cfg,
 		cfg->high_e_low_mw = (int)pair[0];
 		cfg->high_e_high_mw = (int)pair[1];
 	}
+	/* The third cell is the rotation mode; the policy has only the one. */
 	if (!of_property_read_u32_array(clpc_np, "apple,cpu-rot-mw", quad, 3)) {
 		if (quad[0] >= 500)
 			cfg->rot_engage_mw = quad[0];
 		if (quad[1] >= 500)
 			cfg->rot_disengage_mw = quad[1];
-		if (quad[2] >= 1)
-			cfg->rot_min_cores = quad[2];
 	}
 	if (!of_property_read_u32(clpc_np, "apple,cpu-util-target-mw", &val) && val >= 2000)
 		cfg->util_target_mw = val;
@@ -2844,7 +2731,6 @@ static void apple_pmp_load_dt_cfg(struct apple_pmp_policy_cfg *cfg,
 	}
 	if (!of_property_read_u32(clpc_np, "apple,fabric-mem-separation-max", &val))
 		cfg->fab_mem_sep_max = val;
-	of_node_put(clpc_np);
 }
 
 static int apple_pmp_add_cluster(unsigned int index)
@@ -2915,6 +2801,7 @@ static int apple_pmp_thermal_setup(void)
 	unbudgeted = apple_pmp_unbudgeted();
 	trips = unbudgeted ? apple_pmp_trips : apple_pmp_trips_fanless;
 	n_trips = unbudgeted ? ARRAY_SIZE(apple_pmp_trips) : ARRAY_SIZE(apple_pmp_trips_fanless);
+	apple_pmp_get_links(&pmp_thermal.links, pmp_thermal.sensors->dev->of_node);
 	apple_pmp_load_dt_cfg(&cfg, nr_pcores, unbudgeted);
 	apple_pmp_power_init_cfg(&pmp_thermal.power, &cfg);
 	if (unbudgeted) {
@@ -2997,7 +2884,7 @@ static int apple_pmp_thermal_setup(void)
 		apple_pmp_fast_power_start();
 		apple_pmp_poll_start();
 	}
-	pr_info("apple-pmp-thermal: T8132 provisional policy: CPU/GPU cooling from %d C, target %d C, full protection %ld C, three >=120 C samples for shutdown, 5 ms sampling from %ld C or while cooling (100 ms below), 100 ms governor, %s\n",
+	pr_info("apple-pmp-thermal: provisional policy: CPU/GPU cooling from %d C, target %d C, full protection %ld C, three >=120 C samples for shutdown, 5 ms sampling from %ld C or while cooling (100 ms below), 100 ms governor, %s\n",
 		trips[0].temperature / 1000, trips[1].temperature / 1000,
 		pmp_thermal.cooling.limits.full_cooling_mc / 1000,
 		pmp_thermal.cooling.limits.fast_poll_mc / 1000,
@@ -3062,6 +2949,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	pmp_thermal.critical_dumped = false;
 	INIT_DELAYED_WORK(&pmp_thermal.setup_work, apple_pmp_thermal_setup_work);
 	INIT_DELAYED_WORK(&pmp_thermal.power_work, apple_pmp_power_work);
+	INIT_WORK(&pmp_thermal.board_work, apple_pmp_board_work);
 	INIT_WORK(&pmp_thermal.fast_power_work, apple_pmp_fast_power_work);
 	hrtimer_setup(&pmp_thermal.fast_power_timer, apple_pmp_fast_power_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
@@ -3106,6 +2994,7 @@ static int apple_pmp_thermal_prepare(struct device *dev)
 	if (pmp_thermal.power_polling) {
 		apple_pmp_fast_power_stop();
 		cancel_delayed_work_sync(&pmp_thermal.power_work);
+		cancel_work_sync(&pmp_thermal.board_work);
 	}
 	scoped_guard(mutex, &pmp_thermal.lock)
 		pmp_thermal.sleep_paused_ns = ktime_get_ns();
@@ -3134,6 +3023,8 @@ static void apple_pmp_thermal_complete(struct device *dev)
 		 * and aborted suspends.
 		 */
 		apple_pmp_power_resume(p, pmp_thermal.sleep_paused_ns, now);
+		if (pmp_thermal.batt_ns)
+			pmp_thermal.batt_ns = now;
 		pmp_thermal.hw_snap_valid = false;
 		pmp_thermal.hw_pkg_snap_valid = false;
 		pmp_thermal.soc_nrg_valid = false;
@@ -3196,6 +3087,7 @@ static void apple_pmp_thermal_shutdown(struct platform_device *pdev)
 	cancel_delayed_work_sync(&pmp_thermal.setup_work);
 	apple_pmp_fast_power_stop();
 	cancel_delayed_work_sync(&pmp_thermal.power_work);
+	cancel_work_sync(&pmp_thermal.board_work);
 }
 
 static struct platform_driver apple_pmp_thermal_driver = {

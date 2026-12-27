@@ -683,6 +683,7 @@ static void ane_h16_exec_pad_tail_test(struct kunit *test)
 		struct ane_h16_load_node *n = ane_h16_load_node(test);
 		bool h14 = socs[i] == &ane_h16_test_soc_h14;
 		void *in_cpu, *out_cpu;
+		u64 idle_us;
 		u8 *tail;
 
 		KUNIT_ASSERT_NOT_NULL(test, n);
@@ -703,13 +704,49 @@ static void ane_h16_exec_pad_tail_test(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, memchr_inv(in_cpu, 0xa5, span));
 
 		ane_h16_test_dirty_tail(n, in_cpu, socs[i]);
-		KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_run(&n->a, &n->p, 0), -EINVAL);
+		KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_run(&n->a, &n->p, 0, &idle_us),
+				-EINVAL);
 		KUNIT_EXPECT_EQ(test, ane_h16_test_submit.submits, 2U);
 		KUNIT_EXPECT_FALSE(test, memchr_inv(ane_h16_test_submit.seen, h14 ? 0 : 0xa5, 128));
 		KUNIT_EXPECT_FALSE(test, memchr_inv(in_cpu, 0xa5, span));
 		KUNIT_EXPECT_EQ(test, n->s.active, 0U);
 		KUNIT_EXPECT_TRUE(test, n->p.created);
 	}
+}
+
+static unsigned int ane_h16_test_duty(void *ctx)
+{
+	return *(unsigned int *)ctx;
+}
+
+static void ane_h16_forced_idle_test(struct kunit *test)
+{
+	static const struct ane_h16_session_ops with_duty = { .duty = ane_h16_test_duty };
+	static const struct ane_h16_session_ops without = {};
+	struct ane_h16_session *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	unsigned int duty = APPLE_CLPC_ANE_DUTY_FULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->ctx = &duty;
+
+	/* A backend without a governor never idles. */
+	s->ops = &without;
+	KUNIT_EXPECT_EQ(test, ane_h16_forced_idle_us(s, NSEC_PER_MSEC), 0ULL);
+
+	s->ops = &with_duty;
+	KUNIT_EXPECT_EQ(test, ane_h16_forced_idle_us(s, NSEC_PER_MSEC), 0ULL);
+
+	/* Half duty idles as long as it ran, and nothing ran needs no idle. */
+	duty = APPLE_CLPC_ANE_DUTY_FULL / 2;
+	KUNIT_EXPECT_EQ(test, ane_h16_forced_idle_us(s, NSEC_PER_MSEC), 1000ULL);
+	KUNIT_EXPECT_EQ(test, ane_h16_forced_idle_us(s, 0), 0ULL);
+
+	/* The floor on duty and the ceiling on one sleep both hold. */
+	duty = 0;
+	KUNIT_EXPECT_EQ(test, ane_h16_forced_idle_us(s, NSEC_PER_MSEC),
+			1000ULL * (APPLE_CLPC_ANE_DUTY_FULL - APPLE_CLPC_ANE_DUTY_MIN) /
+			APPLE_CLPC_ANE_DUTY_MIN);
+	KUNIT_EXPECT_EQ(test, ane_h16_forced_idle_us(s, NSEC_PER_SEC), 20000ULL);
 }
 
 static void ane_h16_dmabuf_uapi_test(struct kunit *test)
@@ -4530,6 +4567,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_accel_user_pages_test),
 	KUNIT_CASE(ane_h16_accel_user_bounce_test),
 	KUNIT_CASE(ane_h16_accel_sysfs_test),
+	KUNIT_CASE(ane_h16_forced_idle_test),
 	KUNIT_CASE(ane_h16_dmabuf_uapi_test),
 	KUNIT_CASE(ane_h16_dmabuf_sgt_lifetime_test),
 	KUNIT_CASE(ane_h16_exec_sync_uapi_test),

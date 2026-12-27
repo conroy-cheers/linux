@@ -1085,6 +1085,10 @@ static void apple_clpc_cpg_keepalive_floor_reject_test(struct kunit *test)
 	clpc->stopped = true;
 	clpc->ane = &ane;
 	clpc->ane_states[APPLE_CLPC_DCS] = 1;
+	/* As probe leaves them: no cap from the thermal governor. */
+	clpc->dcs_cap_state = apple_clpc_max_state(clpc, APPLE_CLPC_DCS);
+	clpc->soc_cap_state = apple_clpc_max_state(clpc, APPLE_CLPC_SOC);
+	clpc->applied_dcs_ceiling = clpc->dcs_cap_state;
 
 	apple_clpc_cpg_keepalive_set(clpc, false, true);
 
@@ -1130,7 +1134,41 @@ static void apple_clpc_cpg_keepalive_floor_reject_test(struct kunit *test)
 	free_cpumask_var(clpc->covered);
 }
 
+/* The uncore blocks find their clusters whatever order the policies came in. */
+static void apple_clpc_uncore_cluster_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	for (i = 0; i < 2; i++)
+		KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->clusters[i].cpus,
+							   GFP_KERNEL));
+	/* The P cluster's policy came first; the blocks are E, then P. */
+	clpc->clusters[0].capacity_dmips = 1024;
+	clpc->clusters[1].capacity_dmips = 754;
+	clpc->clusters[1].policy_cpu = 1;
+	cpumask_set_cpu(0, clpc->clusters[0].cpus);
+	if (nr_cpu_ids > 1)
+		cpumask_set_cpu(1, clpc->clusters[1].cpus);
+
+	clpc->uncore_cpu[0] = -ENODEV;
+	clpc->uncore_cpu[1] = -ENODEV;
+	KUNIT_EXPECT_NULL(test, apple_clpc_uncore_cluster(clpc, 0));
+	clpc->nr_clusters = 2;
+	KUNIT_EXPECT_PTR_EQ(test, apple_clpc_uncore_cluster(clpc, 0), &clpc->clusters[1]);
+	KUNIT_EXPECT_PTR_EQ(test, apple_clpc_uncore_cluster(clpc, 1), &clpc->clusters[0]);
+
+	/* The device tree's word goes before the order. */
+	clpc->uncore_cpu[0] = 0;
+	KUNIT_EXPECT_PTR_EQ(test, apple_clpc_uncore_cluster(clpc, 0), &clpc->clusters[0]);
+
+	for (i = 0; i < 2; i++)
+		free_cpumask_var(clpc->clusters[i].cpus);
+}
+
 static struct kunit_case apple_clpc_cases[] = {
+	KUNIT_CASE(apple_clpc_uncore_cluster_test),
 	KUNIT_CASE(apple_clpc_cpu_busy_floor_test),
 	KUNIT_CASE(apple_clpc_cpg_keepalive_transitions_test),
 	KUNIT_CASE(apple_clpc_cpg_keepalive_suspend_resume_test),
@@ -2275,6 +2313,7 @@ static void apple_clpc_policy_lifecycle_test(struct kunit *test)
 	mutex_init(&clpc->sample_lock);
 	mutex_init(&clpc->qos_lock);
 	freq_constraints_init(&pol->constraints);
+	clpc->hw = &apple_clpc_hw_t8132;
 	clpc->stopped = true;
 	clpc->nr_clusters = 1;
 	clpc->clusters[0].policy_cpu = 0;

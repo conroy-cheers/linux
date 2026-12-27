@@ -3719,6 +3719,13 @@ static void ane_fw_program_sync(void *ctx, const struct ane_fw_surface *s, bool 
 		dma_sync_sgtable_for_cpu(b->memory, &m->sgt, DMA_BIDIRECTIONAL);
 }
 
+static unsigned int ane_fw_program_duty(void *ctx)
+{
+	struct ane_fw_backend *b = ctx;
+
+	return apple_clpc_ane_duty_permille(b->clpc);
+}
+
 static void ane_fw_program_busy(void *ctx, bool busy)
 {
 	struct ane_fw_backend *b = ctx;
@@ -3741,6 +3748,7 @@ static const struct ane_h16_session_ops ane_fw_session_ops = {
 	.log = ane_fw_program_log,
 	.sync = ane_fw_program_sync,
 	.busy = ane_fw_program_busy,
+	.duty = ane_fw_program_duty,
 	.wake = ane_fw_session_wake,
 	.wake_put = ane_fw_session_wake_put,
 	.hung = ane_fw_hung,
