@@ -423,15 +423,9 @@ impl Rtkit {
         to_result(unsafe { bindings::apple_rtkit_wake(self.rtk) })
     }
 
-    /// The C handle, for the stop at a sleep's commit.
+    /// The C handle, for a system sleep's stop and restart.
     pub(crate) fn as_raw(&self) -> *mut bindings::apple_rtkit {
         self.rtk
-    }
-
-    /// Prepares for HELLO from firmware restarting warm, which keeps its buffers and rings.
-    pub(crate) fn warm_restart(&mut self) -> Result {
-        // SAFETY: `rtk` is live by the type invariant.
-        to_result(unsafe { bindings::apple_rtkit_warm_restart(self.rtk) })
     }
 
     /// Waits for the firmware to report in without an IOP power request, runs `before_ap`, then
@@ -447,12 +441,6 @@ impl Rtkit {
     ) -> Result {
         // SAFETY: `rtk` is live by the type invariant; the caller vouches for the hook.
         to_result(unsafe { bindings::apple_rtkit_boot_with(self.rtk, Some(before_ap), data) })
-    }
-
-    /// Waits for the firmware to report in, and sets the AP on.
-    pub(crate) fn boot(&mut self) -> Result {
-        // SAFETY: `rtk` is live by the type invariant.
-        to_result(unsafe { bindings::apple_rtkit_boot(self.rtk) })
     }
 
     fn running(&self) -> bool {
