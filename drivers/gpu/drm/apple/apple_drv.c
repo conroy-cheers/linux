@@ -3936,10 +3936,6 @@ static int apple_drm_init(struct device *dev)
 		}
 	}
 
-	/* Registration makes KMS visible before the first destructive T8132
-	 * swap. Hold the modeset locks across activation so an early userspace
-	 * commit cannot race the retained startup surface.
-	 */
 	/*
 	 * T6041 panel: everything that can still be refused is tried while
 	 * the boot framebuffer owns the screen; past the eviction there is no
@@ -3979,16 +3975,26 @@ static int apple_drm_init(struct device *dev)
 	}
 	module_put(THIS_MODULE);
 
-	if (retained_modeset)
-		drm_modeset_lock_all(&apple->drm);
+	/*
+	 * Unregistering the boot framebuffer's own DRM device takes its client
+	 * and modeset locks, so this device's cannot be held yet. Nothing can
+	 * commit to this one before it is registered.
+	 */
 	fb_size = fb_r.end - fb_r.start + 1;
 	ret = aperture_remove_conflicting_devices(fb_r.start, fb_size,
 						  apple_drm_driver.name);
 	if (ret) {
 		dev_err(dev, "Failed remove fb: %d\n", ret);
-		goto err_unlock;
+		goto err_unbind;
 	}
 
+	/*
+	 * Registration makes KMS visible before the first destructive T8132
+	 * swap. Hold the modeset locks across activation so an early userspace
+	 * commit cannot race the retained startup surface.
+	 */
+	if (retained_modeset)
+		drm_modeset_lock_all(&apple->drm);
 	ret = drm_dev_register(&apple->drm, 0);
 	if (ret)
 		goto err_unlock;
