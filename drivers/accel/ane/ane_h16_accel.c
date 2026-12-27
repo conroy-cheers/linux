@@ -49,7 +49,7 @@
 #include "ane_h16_accel.h"
 
 /*
- * AppleT8132CLPC ANEForcedIdleLimiter (0xfffffe0009fb2da8) engine-side
+ * AppleT8132CLPC ANEForcedIdleLimiter engine-side
  * forced-idle duty-cycle pacing: sleeps after ANE execution outside locks and
  * dma_fence signalling whenever CLPC requests duty < 1000 permille.
  */
