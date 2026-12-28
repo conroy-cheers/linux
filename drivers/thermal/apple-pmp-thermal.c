@@ -7,7 +7,6 @@
  */
 
 #include <linux/arch_topology.h>
-#include <linux/backlight.h>
 #include <linux/cpu.h>
 #include <linux/cpu_cooling.h>
 #include <linux/cpufreq.h>
@@ -98,16 +97,6 @@ module_param(enable_btm_pmu, bool, 0644);
 MODULE_PARM_DESC(enable_btm_pmu,
 		 "Enable Abbey PMU mailbox CPMS rate/droop control (default: false; unused on J713 macOS)");
 
-static bool enable_thermal_charger_limit = true;
-module_param(enable_thermal_charger_limit, bool, 0644);
-MODULE_PARM_DESC(enable_thermal_charger_limit,
-		 "Pause battery charging under severe skin heat (>=42 C, SoC >=20%)");
-
-static bool enable_thermal_backlight_cap = true;
-module_param(enable_thermal_backlight_cap, bool, 0644);
-MODULE_PARM_DESC(enable_thermal_backlight_cap,
-		 "Apply soft display backlight ceiling under severe skin heat (>=44 C)");
-
 struct apple_pmp_cluster {
 	struct cpufreq_policy *policy; /* NULL once cpufreq gave the cluster up */
 	struct thermal_cooling_device *cdev;
@@ -167,14 +156,6 @@ static struct {
 	unsigned int batt_btrs_pct;
 	bool smc_has_pbat, smc_has_phpb, smc_has_phpm, smc_has_phps;
 	unsigned int smc_pbat_mw, smc_phpb_mw, smc_phpm_mw, smc_phps_mw;
-	/* What the sampler wants of the charger and the backlight. */
-	bool want_chg_throttle;
-	unsigned int want_bl_cap_pct;
-	bool applied_chg_throttle;
-	unsigned int applied_bl_cap_pct;
-	int bl_saved_brightness;
-	int bl_applied_brightness;
-	bool bl_cap_active;
 	bool batt_ra_valid;
 	unsigned int batt_ra_table[MACSMC_BATT_RA_POINTS];
 	struct device *power_hwmon;
@@ -244,8 +225,6 @@ static struct {
 	.poll_lock = __SPIN_LOCK_UNLOCKED(pmp_thermal.poll_lock),
 	.pmu_effort_ppm = APPLE_PMP_EFFORT_ONE,
 	.batt_btrs_pct = 100,
-	.applied_bl_cap_pct = 100,
-	.want_bl_cap_pct = 100,
 };
 
 /* Read-only cadence diagnostics: reading temperatures must not advance these. */
@@ -263,7 +242,7 @@ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
 	e_mw = pmp_thermal.hw_energy_active ? pmp_thermal.hw_mw[1] : pmp_thermal.rail_mw[1];
 	g_mw = pmp_thermal.hw_energy_active ? pmp_thermal.hw_mw[2] : pmp_thermal.rail_mw[2];
 	return scnprintf(buffer, PAGE_SIZE,
-		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d pkg_rail_mw=%d soc_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d smc_l3=%d skin_mc=%d skin_low_mc=%d skin_high_mc=%d smc_budget_mw=%u smc_p012=%u,%u,%u ptd_budget_mw=%u util_mw=%u bg_mw=%u tpl=%d clpc_pi=%d pkg_eff=%d cpu_eff=%d gpu_eff=%d cpu_lim_mw=%d gpu_lim_mw=%d cpu_frac=%d rec_p=%u dram_th=%d hw_energy=%d fast_ms=%u smc_p_mw=%u smc_e_mw=%u smc_g_mw=%u gpu_cal=%u fast_n=%llu pcore_mw=%u,%u,%u,%u high_e=%d on_ac=%d batt_mv=%u cell_min_mv=%u batt_voc=%u batt_mw=%u batt_r=%u batt_r0=%u batt_lim_mw=%u batt_droop_mw=%u btm_wc_v=%u btm_wc_i=%d btm_vdd=%u btm_rate=%u btm_pi_eff=%u btm_pi_int=%d ane_act=%d ane_util=%u dpe_ane_mw=%u ane_duty=%u pmu_eff=%u dpe_dram_mw=%u dpe_fab_mw=%u dpe_disp_mw=%u dpe_media_mw=%u mem_spl=%d mem_lim=%d fab_lim=%d dcs_cap=%u soc_cap=%u lpm=%d chg_th=%d bl_cap=%u btrs=%u pbat_mw=%u phpb_mw=%u phpm_mw=%u phps_mw=%u batt_age_ms=%lld\n",
+		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d pkg_rail_mw=%d soc_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d smc_l3=%d skin_mc=%d skin_low_mc=%d skin_high_mc=%d smc_budget_mw=%u smc_p012=%u,%u,%u ptd_budget_mw=%u util_mw=%u bg_mw=%u tpl=%d clpc_pi=%d pkg_eff=%d cpu_eff=%d gpu_eff=%d cpu_lim_mw=%d gpu_lim_mw=%d cpu_frac=%d rec_p=%u dram_th=%d hw_energy=%d fast_ms=%u smc_p_mw=%u smc_e_mw=%u smc_g_mw=%u gpu_cal=%u fast_n=%llu pcore_mw=%u,%u,%u,%u high_e=%d on_ac=%d batt_mv=%u cell_min_mv=%u batt_voc=%u batt_mw=%u batt_r=%u batt_r0=%u batt_lim_mw=%u batt_droop_mw=%u btm_wc_v=%u btm_wc_i=%d btm_vdd=%u btm_rate=%u btm_pi_eff=%u btm_pi_int=%d ane_act=%d ane_util=%u dpe_ane_mw=%u ane_duty=%u pmu_eff=%u dpe_dram_mw=%u dpe_fab_mw=%u dpe_disp_mw=%u dpe_media_mw=%u mem_spl=%d mem_lim=%d fab_lim=%d dcs_cap=%u soc_cap=%u lpm=%d btrs=%u pbat_mw=%u phpb_mw=%u phpm_mw=%u phps_mw=%u batt_age_ms=%lld\n",
 		p->last_ns, p_mw, e_mw, g_mw, p->total_mw, p->pkg_rail_mw, p->soc_other_mw,
 		p->sustainable_mw,
 		p->allowed_mw, p->credit_mj, p->filtered_mc,
@@ -296,7 +275,6 @@ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
 		pmp_thermal.dpe_disp_mw, pmp_thermal.dpe_media_mw,
 		p->mem_spl_effort, p->mem_lim_effort, p->fab_lim_effort,
 		p->dcs_cap_state, p->soc_cap_state, p->low_power_mode,
-		pmp_thermal.applied_chg_throttle, pmp_thermal.applied_bl_cap_pct,
 		pmp_thermal.batt_btrs_pct,
 		pmp_thermal.smc_pbat_mw, pmp_thermal.smc_phpb_mw,
 		pmp_thermal.smc_phpm_mw, pmp_thermal.smc_phps_mw,
@@ -705,73 +683,6 @@ static bool apple_pmp_on_ac_locked(u64 now)
 
 static int apple_pmp_guard(unsigned int level);
 
-/*
- * Soft thermal display backlight ceiling on apple-panel-bl. Never fights user
- * dimming; saves user brightness on entry and restores on cooldown only if the
- * user did not manually move brightness away from our applied cap.
- */
-static void apple_pmp_apply_backlight_cap(unsigned int cap_pct)
-{
-#if IS_REACHABLE(CONFIG_BACKLIGHT_CLASS_DEVICE)
-	struct backlight_device *bd;
-	int cur, max_bl, cap_val;
-
-	cap_pct = clamp_t(unsigned int, cap_pct, 50U, 100U);
-	if (cap_pct == 100U && !pmp_thermal.bl_cap_active) {
-		pmp_thermal.applied_bl_cap_pct = 100U;
-		return;
-	}
-
-	bd = backlight_device_get_by_name("apple-panel-bl");
-	if (!bd) {
-		pmp_thermal.applied_bl_cap_pct = 100U;
-		pmp_thermal.bl_cap_active = false;
-		return;
-	}
-
-	max_bl = bd->props.max_brightness;
-	cur = bd->props.brightness;
-	if (max_bl <= 0) {
-		put_device(&bd->dev);
-		return;
-	}
-
-	if (cap_pct >= 100U) {
-		if (pmp_thermal.bl_cap_active &&
-		    cur == pmp_thermal.bl_applied_brightness &&
-		    pmp_thermal.bl_saved_brightness > cur) {
-			backlight_device_set_brightness(bd,
-				min(pmp_thermal.bl_saved_brightness, max_bl));
-		}
-		pmp_thermal.bl_cap_active = false;
-		pmp_thermal.applied_bl_cap_pct = 100U;
-		put_device(&bd->dev);
-		return;
-	}
-
-	cap_val = max(1, (max_bl * (int)cap_pct) / 100);
-	if (!pmp_thermal.bl_cap_active) {
-		pmp_thermal.bl_saved_brightness = cur;
-		pmp_thermal.bl_cap_active = true;
-	} else if (cur < pmp_thermal.bl_applied_brightness) {
-		/* User dimmed below our cap: remember their new lower level */
-		pmp_thermal.bl_saved_brightness = cur;
-	}
-
-	if (cur > cap_val) {
-		backlight_device_set_brightness(bd, cap_val);
-		pmp_thermal.bl_applied_brightness = cap_val;
-	} else {
-		pmp_thermal.bl_applied_brightness = cur;
-	}
-	pmp_thermal.applied_bl_cap_pct = cap_pct;
-	put_device(&bd->dev);
-#else
-	pmp_thermal.applied_bl_cap_pct = 100U;
-	pmp_thermal.bl_cap_active = false;
-#endif
-}
-
 static void apple_pmp_parse_ppm_budgets(const struct apple_pmp_smc_budget *ppm_b,
 					struct apple_pmp_smc_thermal *smc_th,
 					unsigned int *dram_mw_out,
@@ -863,7 +774,7 @@ static void apple_pmp_store_battery_locked(const struct macsmc_battery_telemetry
 
 /*
  * Everything the governor asks of other drivers that no CPU or GPU limit waits
- * for: battery telemetry, the charger, the backlight and the PMU's mailbox.
+ * for: battery telemetry and the PMU's mailbox.
  * They take those drivers' locks and dozens of SMC commands, so they have a
  * work item of their own: if one of them blocks, the samplers and every limit
  * go on, and the battery's last word on AC expires.
@@ -872,27 +783,18 @@ static void apple_pmp_board_work(struct work_struct *work)
 {
 	const struct apple_pmp_links *links = &pmp_thermal.links;
 	struct macsmc_battery_telemetry bt;
-	bool have_batt, want_chg, on_ac;
-	unsigned int want_bl, cells, vcut, mw;
+	unsigned int cells, vcut, mw;
+	bool have_batt, on_ac;
 
 	have_batt = !macsmc_battery_get_telemetry(links->smc, &bt);
 	scoped_guard(mutex, &pmp_thermal.lock) {
 		if (have_batt)
 			apple_pmp_store_battery_locked(&bt);
 		on_ac = apple_pmp_on_ac_locked(ktime_get_ns());
-		want_chg = pmp_thermal.want_chg_throttle;
-		want_bl = pmp_thermal.want_bl_cap_pct;
 		cells = pmp_thermal.power.cfg.battery_cells;
 		vcut = pmp_thermal.batt_vcut_mv;
 		mw = pmp_thermal.rail_mw[0] + pmp_thermal.rail_mw[1] + pmp_thermal.rail_mw[2];
 	}
-
-	if (want_chg != pmp_thermal.applied_chg_throttle &&
-	    !macsmc_power_set_thermal_charge_limit(links->smc, want_chg))
-		pmp_thermal.applied_chg_throttle = want_chg;
-	if (want_bl != pmp_thermal.applied_bl_cap_pct ||
-	    (want_bl < 100U && pmp_thermal.bl_cap_active))
-		apple_pmp_apply_backlight_cap(want_bl);
 
 	/*
 	 * The PMU mailbox (config-auto-rate-change-flag and function-btm-vthr in
@@ -1116,13 +1018,6 @@ static void apple_pmp_power_work(struct work_struct *work)
 					   pmp_thermal.dpe_ane_mw ?:
 					   (pmp_thermal.ane_util_permille * 3U),
 					   dram_th);
-		apple_pmp_thermal_mitigator_step(p, apple_pmp_on_ac_locked(now),
-						 p->skin_mc, p->tpl,
-						 pmp_thermal.batt_soc_pct);
-		pmp_thermal.want_chg_throttle = READ_ONCE(enable_thermal_charger_limit) &&
-						!p->unbudgeted && p->thermal_chg_throttled;
-		pmp_thermal.want_bl_cap_pct = READ_ONCE(enable_thermal_backlight_cap) &&
-					      !p->unbudgeted ? p->thermal_bl_cap_pct : 100U;
 		/* Keep SMC anchor at 500 ms when 12 ms hardware energy loop is running */
 		if (!pmp_thermal.hw_energy_active && p->clpc_pi_active && !p->fault &&
 		    (p->pkg_rail_mw >= 1500 || p->total_mw >= 1500 ||
@@ -2411,11 +2306,6 @@ static void apple_pmp_thermal_cleanup(void)
 		.soc_cap_state = pmp_thermal.power.cfg.soc_max_state,
 		.ane_duty_permille = APPLE_CLPC_ANE_DUTY_FULL,
 	});
-	if (pmp_thermal.applied_chg_throttle) {
-		macsmc_power_set_thermal_charge_limit(pmp_thermal.links.smc, false);
-		pmp_thermal.applied_chg_throttle = false;
-	}
-	apple_pmp_apply_backlight_cap(100U);
 	if (pmp_thermal.power_hwmon) {
 		hwmon_device_unregister(pmp_thermal.power_hwmon);
 		pmp_thermal.power_hwmon = NULL;
@@ -2452,8 +2342,6 @@ static void apple_pmp_thermal_cleanup(void)
 	pmp_thermal.gpu_published = false;
 	pmp_thermal.sleep_paused_ns = 0;
 	pmp_thermal.setup_paused = false;
-	pmp_thermal.want_chg_throttle = false;
-	pmp_thermal.want_bl_cap_pct = 100U;
 	apple_pmp_put_links(&pmp_thermal.links);
 	pmp_thermal.enabled = false;
 	pmp_thermal.ready = false;

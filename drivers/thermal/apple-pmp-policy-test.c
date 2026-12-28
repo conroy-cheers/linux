@@ -1522,12 +1522,10 @@ static void apple_pmp_test_profile_studio_desktop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state.dcs_cap_state, 7U);
 	KUNIT_EXPECT_EQ(test, state.soc_cap_state, 4U);
 
-	/* 0S desktop ignores battery droop calls and never inhibits charger */
+	/* 0S desktop ignores battery droop calls */
 	apple_pmp_battery_update(&state, now, false, 0, 100000, 0, 250, 0, 0, 0, NULL);
 	KUNIT_EXPECT_TRUE(test, state.on_ac);
 	KUNIT_EXPECT_EQ(test, state.batt_limit_mw, 200000U);
-	apple_pmp_thermal_mitigator_step(&state, true, 45000, 2, 50);
-	KUNIT_EXPECT_FALSE(test, state.thermal_chg_throttled);
 
 	/* Warmup 3 samples under 120 W budget -> stays at 20 P-cores, DCS 7 / SOC 4 */
 	for (i = 0; i < 4; i++)

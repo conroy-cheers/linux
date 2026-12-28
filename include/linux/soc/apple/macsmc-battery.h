@@ -39,16 +39,9 @@ struct device_node;
 #if IS_REACHABLE(CONFIG_MACSMC_POWER)
 int macsmc_battery_get_telemetry(const struct device_node *smc,
 				 struct macsmc_battery_telemetry *out);
-int macsmc_power_set_thermal_charge_limit(const struct device_node *smc, bool throttle);
 #else
 static inline int macsmc_battery_get_telemetry(const struct device_node *smc,
 					       struct macsmc_battery_telemetry *out)
-{
-	return -ENODEV;
-}
-
-static inline int macsmc_power_set_thermal_charge_limit(const struct device_node *smc,
-							bool throttle)
 {
 	return -ENODEV;
 }

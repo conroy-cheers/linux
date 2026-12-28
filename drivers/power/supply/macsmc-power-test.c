@@ -1479,55 +1479,7 @@ static void macsmc_charge_threshold_read_serialized_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->value, 80);
 }
 
-static int charge_test_thermal_hold(struct macsmc_charge_test *t, bool hold)
-{
-	guard(mutex)(&t->power.charge_lock);
-	return macsmc_battery_set_thermal_hold(&t->power, hold);
-}
-
-/* The thermal hold ends only once the SMC took the write that ends it. */
-static void macsmc_charge_thermal_hold_test(struct kunit *test)
-{
-	struct macsmc_charge_test *t = test->priv;
-
-	t->power.has_chte = true;
-	KUNIT_EXPECT_EQ(test, charge_test_thermal_hold(t, true), 1);
-	KUNIT_EXPECT_NE(test, t->chte, 0U);
-	KUNIT_EXPECT_EQ(test, charge_test_thermal_hold(t, true), 0);
-
-	t->fail_key = SMC_KEY(CHTE);
-	t->fail_write = true;
-	t->fail_err = -EIO;
-	KUNIT_EXPECT_EQ(test, charge_test_thermal_hold(t, false), -EIO);
-	KUNIT_EXPECT_NE(test, t->chte, 0U);
-	KUNIT_EXPECT_TRUE(test, t->power.thermal_charge_throttled);
-
-	/* The governor asks again: this must reach the SMC. */
-	t->fail_key = 0;
-	KUNIT_EXPECT_EQ(test, charge_test_thermal_hold(t, false), 1);
-	KUNIT_EXPECT_EQ(test, t->chte, 0U);
-	KUNIT_EXPECT_FALSE(test, t->power.thermal_charge_throttled);
-}
-
-/* A hold must not replace the user's own inhibit, nor end it. */
-static void macsmc_charge_thermal_hold_user_test(struct kunit *test)
-{
-	struct macsmc_charge_test *t = test->priv;
-	u32 inhibited;
-
-	t->power.has_chte = true;
-	KUNIT_ASSERT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
-					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
-	inhibited = t->chte;
-	KUNIT_EXPECT_EQ(test, charge_test_thermal_hold(t, true), 0);
-	KUNIT_EXPECT_FALSE(test, t->power.thermal_charge_throttled);
-	KUNIT_EXPECT_EQ(test, charge_test_thermal_hold(t, false), 0);
-	KUNIT_EXPECT_EQ(test, t->chte, inhibited);
-}
-
 static struct kunit_case macsmc_charge_test_cases[] = {
-	KUNIT_CASE(macsmc_charge_thermal_hold_test),
-	KUNIT_CASE(macsmc_charge_thermal_hold_user_test),
 	KUNIT_CASE(macsmc_charge_hold_test),
 	KUNIT_CASE(macsmc_charge_hold_not_used_with_chte_test),
 	KUNIT_CASE(macsmc_charge_inflow_off_test),

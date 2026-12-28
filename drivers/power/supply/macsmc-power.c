@@ -182,7 +182,6 @@ struct macsmc_power {
 	bool has_aclc;
 	bool has_accf;
 	bool has_acdl;
-	bool thermal_charge_throttled;
 	u64 ra_cache_ns;
 	bool ra_cache_valid;
 	unsigned int ra_cache_mohm[MACSMC_BATT_RA_POINTS];
@@ -1090,7 +1089,6 @@ static int macsmc_battery_set_charge_property(struct macsmc_power *power,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
-		power->thermal_charge_throttled = false;
 		return macsmc_battery_set_charge_behaviour(power, val->intval);
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		if (val->intval < 0 || val->intval > 100)
@@ -1949,54 +1947,6 @@ int macsmc_battery_get_telemetry(const struct device_node *smc,
 }
 EXPORT_SYMBOL_GPL(macsmc_battery_get_telemetry);
 
-/*
- * Pause or resume charging for the thermal governor. The hold stays recorded
- * until the SMC took the write that ends it, so a caller that gets an error can
- * simply ask again.
- */
-static int macsmc_battery_set_thermal_hold(struct macsmc_power *power, bool hold)
-{
-	int ret;
-
-	lockdep_assert_held(&power->charge_lock);
-
-	if (hold == power->thermal_charge_throttled)
-		return 0;
-	if (hold) {
-		ret = macsmc_battery_get_charge_behaviour_locked(power);
-		if (ret < 0)
-			return ret;
-		/* Never override explicit user inhibit/force-discharge/auto-discharge */
-		if (ret != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)
-			return 0;
-	}
-	ret = macsmc_battery_set_charge_behaviour(power, hold ?
-						  POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
-						  POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
-	if (ret < 0)
-		return ret;
-	power->thermal_charge_throttled = hold;
-	return 1;
-}
-
-int macsmc_power_set_thermal_charge_limit(const struct device_node *smc, bool throttle)
-{
-	struct macsmc_power *power;
-	int ret;
-
-	guard(mutex)(&macsmc_power_dbg_lock);
-	power = macsmc_power_battery_locked(smc);
-	if (!power)
-		return -ENODEV;
-
-	scoped_guard(mutex, &power->charge_lock)
-		ret = macsmc_battery_set_thermal_hold(power, throttle);
-	if (ret > 0)
-		power_supply_changed(power->batt);
-	return min(ret, 0);
-}
-EXPORT_SYMBOL_GPL(macsmc_power_set_thermal_charge_limit);
-
 static ssize_t adapter_info_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
@@ -2688,13 +2638,6 @@ static void macsmc_power_remove(struct platform_device *pdev)
 	if (g_power == power)
 		g_power = NULL;
 	mutex_unlock(&macsmc_power_dbg_lock);
-
-	scoped_guard(mutex, &power->charge_lock) {
-		int ret = macsmc_battery_set_thermal_hold(power, false);
-
-		if (ret < 0)
-			dev_err(&pdev->dev, "failed to resume charging: %d\n", ret);
-	}
 
 	disable_delayed_work_sync(&power->dbg_log_work);
 	cancel_work_sync(&power->critical_work);

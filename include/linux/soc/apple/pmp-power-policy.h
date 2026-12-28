@@ -284,9 +284,6 @@ struct apple_pmp_power_policy {
 	/* AppleT8132CLPC ANEForcedIdleLimiter PI */
 	int ane_avg_q8, ane_avg_mw, ane_pi_i, ane_effort;
 	unsigned int ane_duty_permille;
-	/* Skin-driven thermal mitigators (charger + display backlight) */
-	bool thermal_chg_throttled;
-	unsigned int thermal_bl_cap_pct;
 	unsigned int level[3], next_release, good;
 	unsigned int active, smc_pressure_events;
 	bool initialized, fault, unbudgeted, smc_active;
@@ -363,7 +360,6 @@ static inline void apple_pmp_power_init_cfg(struct apple_pmp_power_policy *s,
 		.ane_pi_i = APPLE_PMP_EFFORT_ONE,
 		.ane_effort = APPLE_PMP_EFFORT_ONE,
 		.ane_duty_permille = 1000,
-		.thermal_bl_cap_pct = 100,
 		.level = {8, 8, 8}, .fault = true,
 		.active = 7,
 	};
@@ -1660,45 +1656,6 @@ static inline void apple_pmp_ane_limiter_step(struct apple_pmp_power_policy *s,
 					  250000, APPLE_PMP_EFFORT_ONE);
 	s->ane_duty_permille = (unsigned int)apple_pmp_clamp_i(s->ane_effort / 1000,
 							       250, 1000);
-}
-
-/*
- * Skin-temperature thermal mitigators (macOS thermalmonitord parity):
- * 1. Charger current thermal inhibit: pauses battery charging while staying on
- *    AC (zero battery drain) above 42 C skin (or TPL >= 2) if SoC >= 20%,
- *    releasing cleanly below 40 C skin (or SoC < 15%).
- * 2. Display backlight soft cap: 75% at >= 44 C skin (or TPL >= 2), 50% at
- *    >= 46 C skin (or TPL >= 3), with 1.5 C hysteresis on release.
- */
-static inline void apple_pmp_thermal_mitigator_step(struct apple_pmp_power_policy *s,
-						    bool on_ac, int skin_mc,
-						    int tpl, int soc_pct)
-{
-	/* 1. Charger thermal throttle (laptops with battery only) */
-	if (!s->cfg.battery_cells || !on_ac || (soc_pct >= 0 && soc_pct < 15)) {
-		s->thermal_chg_throttled = false;
-	} else if (!s->thermal_chg_throttled) {
-		if ((skin_mc >= 42000 || tpl >= 2) && (soc_pct < 0 || soc_pct >= 20))
-			s->thermal_chg_throttled = true;
-	} else {
-		if (skin_mc <= 40000 && tpl < 2)
-			s->thermal_chg_throttled = false;
-	}
-
-	/* 2. Display backlight soft cap (100 / 75 / 50 %) */
-	if (!s->thermal_bl_cap_pct)
-		s->thermal_bl_cap_pct = 100U;
-	if (skin_mc >= 46000 || tpl >= 3) {
-		s->thermal_bl_cap_pct = 50U;
-	} else if (s->thermal_bl_cap_pct <= 50U) {
-		if (skin_mc <= 44500 && tpl < 3)
-			s->thermal_bl_cap_pct = (skin_mc >= 44000 || tpl >= 2) ? 75U : 100U;
-	} else if (skin_mc >= 44000 || tpl >= 2) {
-		s->thermal_bl_cap_pct = 75U;
-	} else if (s->thermal_bl_cap_pct < 100U) {
-		if (skin_mc <= 42500 && tpl < 2)
-			s->thermal_bl_cap_pct = 100U;
-	}
 }
 
 /*
