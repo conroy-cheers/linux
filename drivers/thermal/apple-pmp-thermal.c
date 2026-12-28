@@ -164,8 +164,7 @@ static struct {
 	bool batt_on_ac;
 	int batt_soc_pct, batt_temp_dc;
 	unsigned int batt_smc_mv, batt_smc_r_mohm, batt_cell_min_mv, batt_vcut_mv;
-	unsigned int batt_upo_count, batt_upo_flags;
-	unsigned int batt_upo_status, batt_upo_thresh, batt_btrs_pct;
+	unsigned int batt_btrs_pct;
 	bool smc_has_pbat, smc_has_phpb, smc_has_phpm, smc_has_phps;
 	unsigned int smc_pbat_mw, smc_phpb_mw, smc_phpm_mw, smc_phps_mw;
 	/* What the sampler wants of the charger and the backlight. */
@@ -264,7 +263,7 @@ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
 	e_mw = pmp_thermal.hw_energy_active ? pmp_thermal.hw_mw[1] : pmp_thermal.rail_mw[1];
 	g_mw = pmp_thermal.hw_energy_active ? pmp_thermal.hw_mw[2] : pmp_thermal.rail_mw[2];
 	return scnprintf(buffer, PAGE_SIZE,
-		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d pkg_rail_mw=%d soc_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d smc_l3=%d skin_mc=%d skin_low_mc=%d skin_high_mc=%d smc_budget_mw=%u smc_p012=%u,%u,%u ptd_budget_mw=%u util_mw=%u bg_mw=%u tpl=%d clpc_pi=%d pkg_eff=%d cpu_eff=%d gpu_eff=%d cpu_lim_mw=%d gpu_lim_mw=%d cpu_frac=%d rec_p=%u dram_th=%d hw_energy=%d fast_ms=%u smc_p_mw=%u smc_e_mw=%u smc_g_mw=%u gpu_cal=%u fast_n=%llu pcore_mw=%u,%u,%u,%u high_e=%d on_ac=%d batt_mv=%u cell_min_mv=%u batt_voc=%u batt_mw=%u batt_r=%u batt_r0=%u batt_lim_mw=%u batt_droop_mw=%u upo=%u/%#x btm_wc_v=%u btm_wc_i=%d btm_vdd=%u btm_rate=%u btm_pi_eff=%u btm_pi_int=%d ane_act=%d ane_util=%u dpe_ane_mw=%u ane_duty=%u pmu_eff=%u dpe_dram_mw=%u dpe_fab_mw=%u dpe_disp_mw=%u dpe_media_mw=%u mem_spl=%d mem_lim=%d fab_lim=%d dcs_cap=%u soc_cap=%u lpm=%d chg_th=%d bl_cap=%u btrs=%u pbat_mw=%u phpb_mw=%u phpm_mw=%u phps_mw=%u batt_age_ms=%lld\n",
+		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d pkg_rail_mw=%d soc_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d smc_l3=%d skin_mc=%d skin_low_mc=%d skin_high_mc=%d smc_budget_mw=%u smc_p012=%u,%u,%u ptd_budget_mw=%u util_mw=%u bg_mw=%u tpl=%d clpc_pi=%d pkg_eff=%d cpu_eff=%d gpu_eff=%d cpu_lim_mw=%d gpu_lim_mw=%d cpu_frac=%d rec_p=%u dram_th=%d hw_energy=%d fast_ms=%u smc_p_mw=%u smc_e_mw=%u smc_g_mw=%u gpu_cal=%u fast_n=%llu pcore_mw=%u,%u,%u,%u high_e=%d on_ac=%d batt_mv=%u cell_min_mv=%u batt_voc=%u batt_mw=%u batt_r=%u batt_r0=%u batt_lim_mw=%u batt_droop_mw=%u btm_wc_v=%u btm_wc_i=%d btm_vdd=%u btm_rate=%u btm_pi_eff=%u btm_pi_int=%d ane_act=%d ane_util=%u dpe_ane_mw=%u ane_duty=%u pmu_eff=%u dpe_dram_mw=%u dpe_fab_mw=%u dpe_disp_mw=%u dpe_media_mw=%u mem_spl=%d mem_lim=%d fab_lim=%d dcs_cap=%u soc_cap=%u lpm=%d chg_th=%d bl_cap=%u btrs=%u pbat_mw=%u phpb_mw=%u phpm_mw=%u phps_mw=%u batt_age_ms=%lld\n",
 		p->last_ns, p_mw, e_mw, g_mw, p->total_mw, p->pkg_rail_mw, p->soc_other_mw,
 		p->sustainable_mw,
 		p->allowed_mw, p->credit_mj, p->filtered_mc,
@@ -285,7 +284,7 @@ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
 		pmp_thermal.hw_pcore_mw[2], pmp_thermal.hw_pcore_mw[3],
 		p->high_e, p->on_ac, p->batt_mv, p->batt_cell_min_mv, p->batt_v_oc_mv,
 		p->batt_mw, p->batt_r_mohm, p->batt_r0_mohm, p->batt_limit_mw,
-		p->batt_droop_mw, p->batt_upo_count, p->batt_upo_flags,
+		p->batt_droop_mw,
 		p->batt_wc_min_mv, p->batt_wc_peak_ma,
 		p->batt_vdd_mv, pmp_thermal.btm_rate_ms,
 		pmp_thermal.btm_pi_eff_ppm, pmp_thermal.btm_pi_int_ppm,
@@ -854,10 +853,6 @@ static void apple_pmp_store_battery_locked(const struct macsmc_battery_telemetry
 		pmp_thermal.batt_cell_min_mv = bt->cell_min_mv;
 	if (cells && bt->vcut_mv >= cells * 2500 && bt->vcut_mv <= cells * 4200)
 		pmp_thermal.batt_vcut_mv = bt->vcut_mv;
-	pmp_thermal.batt_upo_count = bt->upo_count;
-	pmp_thermal.batt_upo_flags = bt->upo_flags;
-	pmp_thermal.batt_upo_status = bt->upo_status;
-	pmp_thermal.batt_upo_thresh = bt->upo_thresh;
 	pmp_thermal.batt_btrs_pct = bt->btrs_pct && bt->btrs_pct <= 100 ? bt->btrs_pct : 100;
 	if (bt->ra_table_valid) {
 		memcpy(pmp_thermal.batt_ra_table, bt->ra_table_mohm,
@@ -1442,13 +1437,7 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 						     (unsigned int)max(saved_soc, 0));
 
 				p->low_power_mode = low_power;
-				apple_pmp_battery_set_upo(p,
-							  pmp_thermal.batt_upo_count,
-							  pmp_thermal.batt_upo_flags);
-				apple_pmp_battery_set_runtime(p,
-							      pmp_thermal.batt_btrs_pct,
-							      pmp_thermal.batt_upo_status,
-							      pmp_thermal.batt_upo_thresh);
+				apple_pmp_battery_set_runtime(p, pmp_thermal.batt_btrs_pct);
 				apple_pmp_battery_update(p, now, on_ac, v_mv, b_mw,
 							 pmp_thermal.batt_soc_pct,
 							 pmp_thermal.batt_temp_dc,

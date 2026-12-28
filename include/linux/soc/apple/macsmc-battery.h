@@ -26,11 +26,6 @@ struct macsmc_battery_telemetry {
 	bool ra_table_valid;
 	unsigned int ra_table_mohm[MACSMC_BATT_RA_POINTS]; /* BR00..BR14 (mOhm/cell) */
 	u32 chem_id;			/* B0CI battery chemistry ID */
-	u16 upo_count;			/* UPOC lifetime brownout / UPO count */
-	u8 upo_flags;			/* UPOF latched UPO fault flags */
-	u8 upo_recovery;		/* UPOR UPO recovery flag */
-	u8 upo_status;			/* UPOS UPO status bitmask */
-	u8 upo_thresh;			/* UPOT UPO threshold */
 	u8 btrs_pct;			/* BTRS battery thermal runtime scale (0..100) */
 	int btrt_mc;			/* BTRT battery thermal runtime temp/res (milli) */
 	u16 pack_status;		/* B0PS battery pack status bitmask */

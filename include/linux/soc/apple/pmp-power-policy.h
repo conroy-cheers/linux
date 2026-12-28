@@ -278,10 +278,6 @@ struct apple_pmp_power_policy {
 	unsigned int batt_wc_min_mv, batt_vdd_mv;
 	int batt_wc_peak_ma;
 	unsigned int batt_prev_mv, batt_prev_ma;
-	unsigned int batt_upo_count;
-	unsigned int batt_upo_flags;
-	unsigned int batt_upo_status;
-	unsigned int batt_upo_thresh;
 	unsigned int batt_btrs_pct;
 	long long batt_rc_i_q8[4]; /* Q8 mA currents for tau = 1s, 3.33s, 33.3s, 50s */
 	int batt_soc_pct, batt_temp_dc;
@@ -769,23 +765,13 @@ static inline void apple_pmp_apply_cpu_effort(struct apple_pmp_power_policy *s)
  *   online via 12 ms dV/dI (runHFE), tracks weakest cell voltage (BCMW), and
  *   computes exact 10 ms (Pu droop) & 1000 ms (Ps pulse) power ceilings.
  * - Never restricts while on AC power.
+ * - Avoids an unexpected power-off from the pack's present state only. As on
+ *   macOS, an earlier one does not lower the budget.
  */
-static inline void apple_pmp_battery_set_upo(struct apple_pmp_power_policy *s,
-					     unsigned int upo_count,
-					     unsigned int upo_flags)
-{
-	s->batt_upo_count = upo_count;
-	s->batt_upo_flags = upo_flags;
-}
-
 static inline void apple_pmp_battery_set_runtime(struct apple_pmp_power_policy *s,
-						 unsigned int btrs_pct,
-						 unsigned int upo_status,
-						 unsigned int upo_thresh)
+						 unsigned int btrs_pct)
 {
 	s->batt_btrs_pct = (btrs_pct > 0 && btrs_pct <= 100U) ? btrs_pct : 100U;
-	s->batt_upo_status = upo_status;
-	s->batt_upo_thresh = upo_thresh;
 }
 
 static inline void apple_pmp_battery_update(struct apple_pmp_power_policy *s,
@@ -818,7 +804,6 @@ static inline void apple_pmp_battery_update(struct apple_pmp_power_policy *s,
 	unsigned int pack_min_v = cells * 2700U;
 	unsigned int pack_max_v = cells * 5000U;
 	unsigned int pack_knee_v = cells * 3600U;
-	unsigned int pack_upo_cap_v = cells * 3500U;
 	unsigned int batt_to_pkg = s->cfg.batt_to_pkg_pct ?: APPLE_PMP_BATT_TO_PKG_PCT;
 	unsigned int max_allow = s->cfg.max_allowed_mw > 0 ?
 				 (unsigned int)s->cfg.max_allowed_mw :
@@ -856,17 +841,6 @@ static inline void apple_pmp_battery_update(struct apple_pmp_power_policy *s,
 	else if (!s->batt_vcut_mv)
 		s->batt_vcut_mv = pack_floor_mv;
 	v_cut = s->batt_vcut_mv > pack_floor_mv ? s->batt_vcut_mv : pack_floor_mv;
-	/*
-	 * ApplePassthroughPPM::setExternal1sUPOAvoidanceBudget (UPOC/UPOF):
-	 * after a brownout event, raise the pack voltage cutoff by +150 mV/cell
-	 * (capped at 3.5 V/cell) to prevent repeat UPOs.
-	 */
-	if (s->batt_upo_count > 0 || s->batt_upo_flags != 0 ||
-	    s->batt_upo_status != 0 || s->batt_upo_thresh > 0) {
-		v_cut += cells * 150U;
-		if (v_cut > pack_upo_cap_v)
-			v_cut = pack_upo_cap_v;
-	}
 
 	if (smc_r_mohm >= APPLE_PMP_BATT_MIN_R_MOHM &&
 	    smc_r_mohm <= APPLE_PMP_BATT_MAX_R_MOHM * (cells >= 6 ? 2U : 1U)) {
@@ -1083,9 +1057,6 @@ static inline void apple_pmp_battery_update(struct apple_pmp_power_policy *s,
 
 	target_1s_mw = p_droop_1s < p_curve1_mw ? p_droop_1s : p_curve1_mw;
 	target_1s_mw = (target_1s_mw * batt_to_pkg) / 100U;
-	if (s->batt_upo_count > 0 || s->batt_upo_flags != 0 ||
-	    s->batt_upo_status != 0 || s->batt_upo_thresh > 0)
-		target_1s_mw = (target_1s_mw * 90U) / 100U;
 	if (s->batt_btrs_pct > 0 && s->batt_btrs_pct < 100U) {
 		unsigned int scale = s->batt_btrs_pct < 50U ? 50U : s->batt_btrs_pct;
 
@@ -1098,9 +1069,6 @@ static inline void apple_pmp_battery_update(struct apple_pmp_power_policy *s,
 
 	target_droop_mw = p_droop_10ms < p_curve0_mw ? p_droop_10ms : p_curve0_mw;
 	target_droop_mw = (target_droop_mw * batt_to_pkg) / 100U;
-	if (s->batt_upo_count > 0 || s->batt_upo_flags != 0 ||
-	    s->batt_upo_status != 0 || s->batt_upo_thresh > 0)
-		target_droop_mw = (target_droop_mw * 85U) / 100U;
 	if (s->batt_btrs_pct > 0 && s->batt_btrs_pct < 100U) {
 		unsigned int scale = s->batt_btrs_pct < 50U ? 50U : s->batt_btrs_pct;
 

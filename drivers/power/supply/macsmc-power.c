@@ -86,6 +86,15 @@
 #define MACSMC_MAX_BATT_PROPS		50
 #define MACSMC_MAX_AC_PROPS		10
 
+/* What the SMC recorded about the last shutdown the battery forced */
+struct macsmc_shutdown_record {
+	bool valid;
+	bool upo_reboot;		/* UPOR */
+	u8 error_flags;			/* UQd0, or UPOF */
+	u16 nominal_mah;		/* UQK0, or UBNC */
+	u64 timestamp;			/* UB0T */
+};
+
 struct macsmc_power {
 	struct device *dev;
 	struct apple_smc *smc;
@@ -179,8 +188,7 @@ struct macsmc_power {
 	unsigned int ra_cache_mohm[MACSMC_BATT_RA_POINTS];
 	unsigned int vcut_mv_cache;
 	u32 chem_id_cache;
-	u16 upo_count_cache;
-	u8 upo_flags_cache;
+	struct macsmc_shutdown_record last_shutdown;
 
 	struct notifier_block nb;
 	struct work_struct critical_work;
@@ -1659,6 +1667,58 @@ static ssize_t upo_status_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(upo_status);
 
+/*
+ * The SMC keeps a record of a shutdown the battery forced until it is told to
+ * drop it. As on macOS: take it once at boot, publish it, then clear it. It is
+ * for diagnosis only and does not change the power budget.
+ */
+static void macsmc_battery_take_shutdown_record(struct macsmc_power *power)
+{
+	struct macsmc_shutdown_record *rec = &power->last_shutdown;
+	struct apple_smc *smc = power->smc;
+	int ret;
+
+	if (!apple_smc_key_exists(smc, SMC_KEY(UB0C)))
+		return;
+
+	ret = apple_smc_read_u8(smc, SMC_KEY(UQd0), &rec->error_flags);
+	if (ret < 0)
+		ret = apple_smc_read_u8(smc, SMC_KEY(UPOF), &rec->error_flags);
+	if (ret < 0)
+		dev_warn(power->dev, "failed to read the shutdown record: %d\n", ret);
+
+	if (apple_smc_read_u16(smc, SMC_KEY(UQK0), &rec->nominal_mah) < 0)
+		apple_smc_read_u16(smc, SMC_KEY(UBNC), &rec->nominal_mah);
+
+	rec->valid = ret >= 0 && (rec->error_flags || rec->nominal_mah);
+	if (rec->valid) {
+		apple_smc_read_flag(smc, SMC_KEY(UPOR), &rec->upo_reboot);
+		apple_smc_read_u64(smc, SMC_KEY(UB0T), &rec->timestamp);
+		dev_info(power->dev,
+			 "last battery shutdown: unexpected=%u errors=%#x nominal=%u mAh time=%llu\n",
+			 rec->upo_reboot, rec->error_flags, rec->nominal_mah,
+			 rec->timestamp);
+	}
+
+	ret = apple_smc_write_u8(smc, SMC_KEY(UB0C), 1);
+	if (ret < 0)
+		dev_warn(power->dev, "failed to clear the shutdown record: %d\n", ret);
+}
+
+static ssize_t last_shutdown_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(to_power_supply(dev));
+	const struct macsmc_shutdown_record *rec = &power->last_shutdown;
+
+	if (!rec->valid)
+		return sysfs_emit(buf, "none\n");
+	return sysfs_emit(buf, "unexpected=%u errors=0x%02x nominal_mah=%u time=%llu\n",
+			  rec->upo_reboot, rec->error_flags, rec->nominal_mah,
+			  rec->timestamp);
+}
+static DEVICE_ATTR_RO(last_shutdown);
+
 static struct attribute *macsmc_battery_attrs[] = {
 	&dev_attr_charge_full_nominal.attr,
 	&dev_attr_cell_voltages_uv.attr,
@@ -1677,6 +1737,7 @@ static struct attribute *macsmc_battery_attrs[] = {
 	&dev_attr_upo_count.attr,
 	&dev_attr_upo_flags.attr,
 	&dev_attr_upo_status.attr,
+	&dev_attr_last_shutdown.attr,
 	&dev_attr_btra_raw.attr,
 	&dev_attr_btrs_pct.attr,
 	&dev_attr_btrt_mc.attr,
@@ -1858,35 +1919,17 @@ int macsmc_battery_get_telemetry(const struct device_node *smc,
 			}
 			power->ra_cache_valid = ok;
 		}
-		if (power->has_upoc &&
-		    !apple_smc_read_u16(power->smc, SMC_KEY(UPOC), &vu16))
-			power->upo_count_cache = vu16;
-		if (power->has_upof &&
-		    !apple_smc_read_u8(power->smc, SMC_KEY(UPOF), &buic))
-			power->upo_flags_cache = buic;
 		power->ra_cache_ns = now;
 	}
 
 	out->vcut_mv = power->vcut_mv_cache;
 	out->chem_id = power->chem_id_cache;
-	out->upo_count = power->upo_count_cache;
-	out->upo_flags = power->upo_flags_cache;
 	out->btrs_pct = 100;
 	if (power->has_btrs && !apple_smc_read_u8(power->smc, SMC_KEY(BTRS), &buic) &&
 	    buic <= 100)
 		out->btrs_pct = buic;
 	if (power->has_btrt)
 		apple_smc_read_f32_scaled(power->smc, SMC_KEY(BTRT), &out->btrt_mc, 1000);
-	if (power->has_upor) {
-		bool upor = false;
-
-		if (!apple_smc_read_flag(power->smc, SMC_KEY(UPOR), &upor))
-			out->upo_recovery = upor ? 1 : 0;
-	}
-	if (power->has_upos && !apple_smc_read_u8(power->smc, SMC_KEY(UPOS), &buic))
-		out->upo_status = buic;
-	if (power->has_upot && !apple_smc_read_u8(power->smc, SMC_KEY(UPOT), &buic))
-		out->upo_thresh = buic;
 	if (power->has_b0ps) {
 		u8 raw[2];
 
@@ -2528,6 +2571,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 				}
 			}
 		}
+
+		macsmc_battery_take_shutdown_record(power);
 
 		/* Enable critical shutdown notifications by reading status once */
 		macsmc_battery_read_bcf0(power, &val32);
