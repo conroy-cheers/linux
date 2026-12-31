@@ -2050,11 +2050,6 @@ static enum hrtimer_restart apple_pmp_poll_timer(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
-static const struct apple_pmp_cooling_limits *apple_pmp_board_limits(void)
-{
-	return apple_pmp_cooling_limits_for(!pmp_thermal.power.unbudgeted);
-}
-
 static int apple_pmp_smc_thermal_notify(struct notifier_block *nb,
 					unsigned long event, void *data)
 {
@@ -2106,7 +2101,7 @@ static int apple_pmp_change_mode(struct thermal_zone_device *zone,
 	pmp_thermal.gpu_published = false;
 	apple_pmp_gpu_publish(pmp_thermal.sensors, 0, 8, 0);
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
-	apple_pmp_cooling_init_limits(&pmp_thermal.cooling, apple_pmp_board_limits());
+	apple_pmp_cooling_init(&pmp_thermal.cooling);
 	WRITE_ONCE(pmp_thermal.fast_poll, true);
 	ret = apple_pmp_guard(8);
 	apple_pmp_poll_ensure_fast();
@@ -2162,23 +2157,6 @@ static const struct thermal_trip apple_pmp_trips[] = {
 	},
 	{
 		.temperature = APPLE_PMP_TARGET_MC,
-		.hysteresis = 4000,
-		.type = THERMAL_TRIP_PASSIVE,
-	},
-	{
-		.temperature = APPLE_PMP_CRITICAL_MC,
-		.type = THERMAL_TRIP_CRITICAL,
-	},
-};
-
-static const struct thermal_trip apple_pmp_trips_fanless[] = {
-	{
-		.temperature = APPLE_PMP_FANLESS_PASSIVE_MC,
-		.hysteresis = APPLE_PMP_HYST_MC,
-		.type = THERMAL_TRIP_PASSIVE,
-	},
-	{
-		.temperature = APPLE_PMP_FANLESS_TARGET_MC,
 		.hysteresis = 4000,
 		.type = THERMAL_TRIP_PASSIVE,
 	},
@@ -2656,8 +2634,6 @@ static int apple_pmp_thermal_setup(void)
 	bool is_p[APPLE_PMP_MAX_CLUSTERS] = {};
 	struct apple_pmp_policy_cfg cfg;
 	struct thermal_zone_device *zone;
-	const struct thermal_trip *trips;
-	size_t n_trips;
 	unsigned int nr_clusters = 0, nr_pcores = 0, i;
 	bool unbudgeted;
 	int ret;
@@ -2676,8 +2652,6 @@ static int apple_pmp_thermal_setup(void)
 		pmp_thermal.clusters[i].is_p_cluster = is_p[i];
 	}
 	unbudgeted = apple_pmp_unbudgeted();
-	trips = unbudgeted ? apple_pmp_trips : apple_pmp_trips_fanless;
-	n_trips = unbudgeted ? ARRAY_SIZE(apple_pmp_trips) : ARRAY_SIZE(apple_pmp_trips_fanless);
 	apple_pmp_get_links(&pmp_thermal.links, pmp_thermal.sensors->dev->of_node);
 	apple_pmp_load_dt_cfg(&cfg, nr_pcores, unbudgeted);
 	apple_pmp_power_init_cfg(&pmp_thermal.power, &cfg);
@@ -2686,15 +2660,15 @@ static int apple_pmp_thermal_setup(void)
 		pmp_thermal.power.allowed_mw = 0;
 		pmp_thermal.power.unbudgeted = true;
 	}
-	apple_pmp_cooling_init_limits(&pmp_thermal.cooling, apple_pmp_board_limits());
+	apple_pmp_cooling_init(&pmp_thermal.cooling);
 	pmp_thermal.guard_level = 8;
 	for (i = 0; i < pmp_thermal.nr_clusters; i++) {
 		ret = apple_pmp_add_cluster(i);
 		if (ret)
 			goto fail;
 	}
-	zone = thermal_zone_device_register_with_trips("apple-pmp-die", trips,
-						       n_trips, NULL,
+	zone = thermal_zone_device_register_with_trips("apple-pmp-die", apple_pmp_trips,
+						       ARRAY_SIZE(apple_pmp_trips), NULL,
 						       &apple_pmp_thermal_ops, &apple_pmp_params,
 						       0, 0);
 	pmp_thermal.zone = zone;
@@ -2761,10 +2735,7 @@ static int apple_pmp_thermal_setup(void)
 		apple_pmp_fast_power_start();
 		apple_pmp_poll_start();
 	}
-	pr_info("apple-pmp-thermal: provisional policy: CPU/GPU cooling from %d C, target %d C, full protection %ld C, three >=120 C samples for shutdown, 5 ms sampling from %ld C or while cooling (100 ms below), 100 ms governor, %s\n",
-		trips[0].temperature / 1000, trips[1].temperature / 1000,
-		pmp_thermal.cooling.limits.full_cooling_mc / 1000,
-		pmp_thermal.cooling.limits.fast_poll_mc / 1000,
+	pr_info("apple-pmp-thermal: provisional policy: CPU/GPU cooling from 106 C, target 110 C, full protection 115 C, three >=120 C samples for shutdown, 5 ms sampling from 95 C or while cooling (100 ms below), 100 ms governor, %s\n",
 		pmp_thermal.power.unbudgeted ?
 		"no power budget (fan cooled; rail faults still restrict)" :
 		"shared measured-rail power budget");

@@ -1250,45 +1250,6 @@ static void apple_pmp_test_power_resume(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wake_ns - state.last_ns, 700000000ULL);
 }
 
-static void apple_pmp_test_fanless_cooling_limits(struct kunit *test)
-{
-	struct apple_pmp_cooling fanless, fanned;
-	unsigned int i;
-
-	apple_pmp_cooling_init_limits(&fanless, apple_pmp_cooling_limits_for(true));
-	apple_pmp_cooling_init(&fanned);
-
-	for (i = 1; i <= 10; i++) {
-		apple_pmp_cooling_sample(&fanless, i * 20000000ULL, 50000, 0);
-		apple_pmp_cooling_sample(&fanned, i * 20000000ULL, 50000, 0);
-	}
-	for (i = 0; i < 16 && (fanless.level || fanned.level); i++) {
-		apple_pmp_cooling_sample(&fanless, 400000000ULL + i * 200000000ULL, 50000, 0);
-		apple_pmp_cooling_sample(&fanned, 400000000ULL + i * 200000000ULL, 50000, 0);
-	}
-	KUNIT_EXPECT_EQ(test, fanless.level, 0U);
-	KUNIT_EXPECT_EQ(test, fanned.level, 0U);
-
-	/* Fast poll starts at 85 C on fanless vs 95 C on fan-cooled. */
-	KUNIT_EXPECT_FALSE(test, apple_pmp_cooling_fast(&fanless, 84999, 0));
-	KUNIT_EXPECT_TRUE(test, apple_pmp_cooling_fast(&fanless, 85000, 0));
-	KUNIT_EXPECT_FALSE(test, apple_pmp_cooling_fast(&fanned, 94999, 0));
-	KUNIT_EXPECT_TRUE(test, apple_pmp_cooling_fast(&fanned, 95000, 0));
-
-	/* At 100 C fanless engages level 3 while fan-cooled stays at 0. */
-	apple_pmp_cooling_sample(&fanless, 4000000000ULL, 100000, 0);
-	apple_pmp_cooling_sample(&fanned, 4000000000ULL, 100000, 0);
-	KUNIT_EXPECT_EQ(test, fanless.level, 3U);
-	KUNIT_EXPECT_EQ(test, fanned.level, 0U);
-
-	/* At 105 C fanless reaches full protection (level 8, hard), fan-cooled still 0. */
-	apple_pmp_cooling_sample(&fanless, 4050000000ULL, 105000, 0);
-	apple_pmp_cooling_sample(&fanned, 4050000000ULL, 105000, 0);
-	KUNIT_EXPECT_EQ(test, fanless.level, 8U);
-	KUNIT_EXPECT_TRUE(test, fanless.hard);
-	KUNIT_EXPECT_EQ(test, fanned.level, 0U);
-}
-
 static void apple_pmp_test_smc_thermal_pressure_policy(struct kunit *test)
 {
 	struct apple_pmp_power_policy state;
@@ -1606,7 +1567,6 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_unbudgeted_dark),
 	KUNIT_CASE(apple_pmp_test_unbudgeted_missing),
 	KUNIT_CASE(apple_pmp_test_power_resume),
-	KUNIT_CASE(apple_pmp_test_fanless_cooling_limits),
 	KUNIT_CASE(apple_pmp_test_smc_thermal_pressure_policy),
 	KUNIT_CASE(apple_pmp_test_smc_layer3_budget),
 	KUNIT_CASE(apple_pmp_test_profile_m4_max_6s),

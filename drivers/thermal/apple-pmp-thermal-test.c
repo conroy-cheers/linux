@@ -105,7 +105,7 @@ static int pmp_test_init(struct kunit *test)
 	pmp_thermal.gpu_epoch = 0;
 	pmp_thermal.gpu_published = false;
 	apple_pmp_power_init(&pmp_thermal.power);
-	apple_pmp_cooling_init_limits(&pmp_thermal.cooling, apple_pmp_board_limits());
+	apple_pmp_cooling_init(&pmp_thermal.cooling);
 	pmp_thermal.enabled = true;
 	return 0;
 }
@@ -280,45 +280,6 @@ static void pmp_test_zero_status(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pmp_zero.held, held + 1);
 }
 
-/* Fanless boards must throttle well below the fan-cooled 106-115 C envelope. */
-static void pmp_test_fanless_lower_limits(struct kunit *test)
-{
-	struct cpufreq_policy *p_cluster = pmp_test_cluster(test, 0);
-	struct cpufreq_policy *e_cluster = pmp_test_cluster(test, 1);
-	struct pmp_test *t = test->priv;
-	u64 now = ktime_get_ns();
-
-	KUNIT_ASSERT_FALSE(test, pmp_thermal.power.unbudgeted);
-
-	/* Keep power telemetry fresh and exit startup recovery cleanly. */
-	pmp_thermal.power.last_ns = now;
-	pmp_thermal.power.level[0] = 0;
-	pmp_thermal.power.level[1] = 0;
-	pmp_thermal.power.fault = false;
-	pmp_thermal.cooling.hard = false;
-	pmp_thermal.cooling.level = 0;
-	t->mc = 50000;
-	KUNIT_EXPECT_EQ(test, apple_pmp_sample(false), 0);
-	KUNIT_EXPECT_EQ(test, pmp_thermal.guard_level, 0U);
-	KUNIT_EXPECT_EQ(test, pmp_test_max(p_cluster), PMP_TEST_MAX_KHZ);
-	KUNIT_EXPECT_EQ(test, pmp_test_max(e_cluster), PMP_TEST_MAX_KHZ);
-
-	/* At 100 C a fanless board must already engage die backstop cooling. */
-	pmp_thermal.power.last_ns = ktime_get_ns();
-	t->mc = 100000;
-	KUNIT_EXPECT_EQ(test, apple_pmp_sample(false), 0);
-	KUNIT_EXPECT_GT(test, pmp_thermal.guard_level, 0U);
-	KUNIT_EXPECT_LT(test, pmp_test_max(p_cluster), PMP_TEST_MAX_KHZ);
-
-	/* At 105 C a fanless board must reach full protection (min freq). */
-	pmp_thermal.power.last_ns = ktime_get_ns();
-	t->mc = 105000;
-	KUNIT_EXPECT_EQ(test, apple_pmp_sample(false), 0);
-	KUNIT_EXPECT_EQ(test, pmp_thermal.guard_level, 8U);
-	KUNIT_EXPECT_EQ(test, pmp_test_max(p_cluster), PMP_TEST_MIN_KHZ);
-	KUNIT_EXPECT_EQ(test, pmp_test_max(e_cluster), PMP_TEST_MIN_KHZ);
-}
-
 /* SMC thermal-pressure sleep demand must cut CPU and GPU power immediately,
  * even when die temperature is below the passive trip (e.g. 94 C).
  */
@@ -369,7 +330,6 @@ static struct kunit_case pmp_test_cases[] = {
 	KUNIT_CASE(pmp_test_policy_removed),
 	KUNIT_CASE(pmp_test_cpu_without_policy),
 	KUNIT_CASE(pmp_test_hotplug_busy),
-	KUNIT_CASE(pmp_test_fanless_lower_limits),
 	KUNIT_CASE(pmp_test_smc_thermal_sleep_cuts_power),
 	{}
 };
