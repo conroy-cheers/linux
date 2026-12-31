@@ -1255,12 +1255,14 @@ static void apple_pmp_test_smc_thermal_pressure_policy(struct kunit *test)
 	struct apple_pmp_power_policy state;
 	const u32 light[3] = { 1000, 500, 500 };
 	u64 now = 0, pause_ns, wake_ns;
+	int sustainable_mw;
 	unsigned int i;
 
 	apple_pmp_power_init(&state);
 	apple_pmp_power_set_active(&state, 7);
 	for (i = 0; i < 60; i++)
 		apple_pmp_power_sample(&state, now += 500000000ULL, light, 65000, 0);
+	sustainable_mw = state.sustainable_mw;
 	KUNIT_EXPECT_EQ(test, state.level[0], 0U);
 	KUNIT_EXPECT_EQ(test, state.level[1], 0U);
 	KUNIT_EXPECT_EQ(test, state.level[2], 0U);
@@ -1271,7 +1273,8 @@ static void apple_pmp_test_smc_thermal_pressure_policy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state.level[1], 8U);
 	KUNIT_EXPECT_EQ(test, state.level[2], 8U);
 	KUNIT_EXPECT_EQ(test, state.credit_mj, 0LL);
-	KUNIT_EXPECT_EQ(test, state.sustainable_mw, APPLE_PMP_SUSTAINABLE_MIN_MW);
+	KUNIT_EXPECT_EQ(test, state.allowed_mw, APPLE_PMP_SUSTAINABLE_MIN_MW);
+	KUNIT_EXPECT_EQ(test, state.sustainable_mw, sustainable_mw);
 	KUNIT_EXPECT_TRUE(test, apple_pmp_power_smc_pressure_active(&state, now + 1000000000ULL));
 
 	/* Hold stays at level 8 for the full 30 s despite light load and cool die. */
@@ -1284,20 +1287,56 @@ static void apple_pmp_test_smc_thermal_pressure_policy(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, state.credit_mj, 0LL);
 	}
 
-	/* Suspend/resume shifts the remaining hold window forward. */
+	/* The sleep ends the hold, and gradual 1 step/s release resumes. */
 	pause_ns = now + 500000000ULL;
 	wake_ns = pause_ns + 20000000000ULL;
 	apple_pmp_power_resume(&state, pause_ns, wake_ns);
 	now = wake_ns;
-	KUNIT_EXPECT_TRUE(test, apple_pmp_power_smc_pressure_active(&state, now));
-
-	/* Once the 30 s awake hold expires, gradual 1 step/s release resumes. */
-	now += 6000000000ULL;
+	KUNIT_EXPECT_FALSE(test, apple_pmp_power_smc_pressure_active(&state, now));
+	KUNIT_EXPECT_EQ(test, state.sustainable_mw, sustainable_mw);
 	state.last_ns = now - 500000000ULL;
 	state.change_ns = now - 1000000000ULL;
 	apple_pmp_power_sample(&state, now, light, 65000, 0);
-	KUNIT_EXPECT_FALSE(test, apple_pmp_power_smc_pressure_active(&state, now));
 	KUNIT_EXPECT_LT(test, state.level[0] + state.level[1] + state.level[2], 24U);
+}
+
+/* The hold also wins over a budget the SMC publishes, and only while it lasts. */
+static void apple_pmp_test_smc_pressure_caps_budget(struct kunit *test)
+{
+	struct apple_pmp_power_policy state;
+	struct apple_pmp_smc_thermal ptd = {
+		.ptd_budget_valid = true, .ptd_budget_mw = 20000,
+	};
+	struct apple_pmp_smc_thermal skin = {
+		.skin_valid = true, .skin_mc = 30000,
+	};
+	const struct apple_pmp_smc_thermal *t[] = { &ptd, &skin };
+	const u32 mw[3] = { 1000, 500, 500 };
+	unsigned int i, j;
+
+	for (j = 0; j < ARRAY_SIZE(t); j++) {
+		int sustainable_mw;
+		u64 now = 0;
+
+		apple_pmp_power_init(&state);
+		apple_pmp_power_set_active(&state, 7);
+		for (i = 0; i < 10; i++)
+			apple_pmp_power_sample_smc(&state, now += 500000000ULL, mw, 65000, 0,
+						   t[j]);
+		KUNIT_EXPECT_GT(test, state.allowed_mw, 10000);
+		sustainable_mw = state.sustainable_mw;
+
+		apple_pmp_power_smc_pressure(&state, now);
+		for (i = 0; i < 59; i++) {
+			apple_pmp_power_sample_smc(&state, now += 500000000ULL, mw, 65000, 0,
+						   t[j]);
+			KUNIT_EXPECT_EQ(test, state.allowed_mw, APPLE_PMP_SUSTAINABLE_MIN_MW);
+		}
+		KUNIT_EXPECT_EQ(test, state.allowed_100ms_mw, APPLE_PMP_SUSTAINABLE_MIN_MW);
+		apple_pmp_power_sample_smc(&state, now += 500000000ULL, mw, 65000, 0, t[j]);
+		KUNIT_EXPECT_GT(test, state.allowed_mw, 10000);
+		KUNIT_EXPECT_EQ(test, state.sustainable_mw, sustainable_mw);
+	}
 }
 
 static void apple_pmp_test_smc_layer3_budget(struct kunit *test)
@@ -1568,6 +1607,7 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_unbudgeted_missing),
 	KUNIT_CASE(apple_pmp_test_power_resume),
 	KUNIT_CASE(apple_pmp_test_smc_thermal_pressure_policy),
+	KUNIT_CASE(apple_pmp_test_smc_pressure_caps_budget),
 	KUNIT_CASE(apple_pmp_test_smc_layer3_budget),
 	KUNIT_CASE(apple_pmp_test_profile_m4_max_6s),
 	KUNIT_CASE(apple_pmp_test_profile_studio_desktop),

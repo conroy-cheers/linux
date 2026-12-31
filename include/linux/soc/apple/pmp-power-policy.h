@@ -425,10 +425,11 @@ static inline void apple_pmp_power_fail(struct apple_pmp_power_policy *s)
 }
 
 /*
- * SMC firmware signalled thermal-pressure sleep: slash every active CPU/GPU
- * domain to minimum power immediately, drain burst credit, drop the sustained
- * budget to its floor, and hold until APPLE_PMP_SMC_PRESSURE_HOLD_NS elapses
- * after the latest SMC demand.
+ * The SMC asked for a system sleep to cool down, and macsmc sees to it. Until
+ * it comes, cut every active CPU/GPU domain at once and allow the least power,
+ * for APPLE_PMP_SMC_PRESSURE_HOLD_NS after the latest request. macOS has no
+ * such limit, only the sleep: this one is for a sleep that fails or is late.
+ * The sustained budget stays as it was, for after the wake.
  */
 static inline void apple_pmp_power_smc_pressure(struct apple_pmp_power_policy *s,
 						unsigned long long now)
@@ -436,10 +437,8 @@ static inline void apple_pmp_power_smc_pressure(struct apple_pmp_power_policy *s
 	for (unsigned int i = 0; i < 3; i++)
 		s->level[i] = s->active & (1U << i) ? 8 : 0;
 	s->credit_mj = 0;
-	if (!s->unbudgeted) {
-		s->sustainable_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+	if (!s->unbudgeted)
 		s->allowed_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
-	}
 	s->smc_pressure_until_ns = now + APPLE_PMP_SMC_PRESSURE_HOLD_NS;
 	s->smc_pressure_events++;
 	s->change_ns = now;
@@ -449,6 +448,18 @@ static inline bool apple_pmp_power_smc_pressure_active(const struct apple_pmp_po
 						       unsigned long long now)
 {
 	return s->smc_pressure_until_ns && now < s->smc_pressure_until_ns;
+}
+
+/* Whatever budget the SMC publishes, no more than the least during the hold. */
+static inline void apple_pmp_power_smc_pressure_cap(struct apple_pmp_power_policy *s,
+						    unsigned long long now)
+{
+	if (!apple_pmp_power_smc_pressure_active(s, now))
+		return;
+	if (s->allowed_mw > APPLE_PMP_SUSTAINABLE_MIN_MW)
+		s->allowed_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+	if (s->allowed_100ms_mw > APPLE_PMP_SUSTAINABLE_MIN_MW)
+		s->allowed_100ms_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
 }
 
 /* Shift policy timestamps forward by the paused span across system sleep or an
@@ -479,8 +490,8 @@ static inline void apple_pmp_power_resume(struct apple_pmp_power_policy *s,
 		s->change_ns += paused;
 	if (s->tune_ns && s->tune_ns <= pause_ns)
 		s->tune_ns += paused;
-	if (s->smc_pressure_until_ns && s->smc_pressure_until_ns > pause_ns)
-		s->smc_pressure_until_ns += paused;
+	/* The sleep was what the SMC asked for. If it is still too hot, it asks again. */
+	s->smc_pressure_until_ns = 0;
 }
 
 /* Release the largest weighted restriction, round-robin on ties. */
@@ -618,10 +629,8 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 		for (i = 0; i < 3; i++)
 			s->level[i] = s->active & (1U << i) ? 8 : 0;
 		s->credit_mj = 0;
-		if (!s->unbudgeted) {
-			s->sustainable_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+		if (!s->unbudgeted)
 			s->allowed_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
-		}
 		s->change_ns = now;
 		return;
 	}
@@ -1907,6 +1916,7 @@ static inline void apple_pmp_power_sample_smc(struct apple_pmp_power_policy *s,
 				fast_mw = (int)t->ptd_fast_budget_mw;
 			s->allowed_100ms_mw = fast_mw;
 		}
+		apple_pmp_power_smc_pressure_cap(s, now);
 		/*
 		 * If the 12 ms hardware-energy fast loop stepped within the last
 		 * 100 ms, let it own the PI cadence instead of double-stepping on
@@ -1967,6 +1977,7 @@ static inline void apple_pmp_power_sample_smc(struct apple_pmp_power_policy *s,
 	if (allowed_mw > cfg_peak_mw)
 		allowed_mw = cfg_peak_mw;
 	s->allowed_mw = allowed_mw;
+	apple_pmp_power_smc_pressure_cap(s, now);
 
 	if (now - s->change_ns < 1000000000ULL)
 		return;

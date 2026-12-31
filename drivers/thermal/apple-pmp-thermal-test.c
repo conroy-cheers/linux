@@ -316,7 +316,8 @@ static void pmp_test_smc_thermal_sleep_cuts_power(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pmp_thermal.power.level[1], 8U);
 	KUNIT_EXPECT_EQ(test, pmp_thermal.power.level[2], 8U);
 	KUNIT_EXPECT_EQ(test, pmp_thermal.power.credit_mj, 0LL);
-	KUNIT_EXPECT_EQ(test, pmp_thermal.power.sustainable_mw, APPLE_PMP_SUSTAINABLE_MIN_MW);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.power.allowed_mw, APPLE_PMP_SUSTAINABLE_MIN_MW);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.power.sustainable_mw, 12000);
 	KUNIT_EXPECT_EQ(test, pmp_thermal.power.smc_pressure_events, 1U);
 	KUNIT_EXPECT_EQ(test, pmp_test_max(p_cluster), PMP_TEST_MIN_KHZ);
 	KUNIT_EXPECT_EQ(test, pmp_test_max(e_cluster), PMP_TEST_MIN_KHZ);

@@ -5441,13 +5441,14 @@ static int apple_clpc_thermal_notify(struct notifier_block *nb, unsigned long ev
 
 	if (event != APPLE_SMC_THERMAL_SLEEP_DEMAND)
 		return NOTIFY_DONE;
+	if (!apple_clpc_thermal_wanted(clpc, jiffies))
+		dev_warn(clpc->dev,
+			 "CPUs and GPU slowed until the sleep the SMC asks for, or %u s after it last did\n",
+			 APPLE_CLPC_THERMAL_HOLD_MS / 1000);
 	WRITE_ONCE(clpc->thermal_until,
 		   jiffies + msecs_to_jiffies(APPLE_CLPC_THERMAL_HOLD_MS));
 	if (!READ_ONCE(clpc->stopped))
 		mod_delayed_work(system_freezable_power_efficient_wq, &clpc->work, 0);
-	dev_warn_ratelimited(clpc->dev,
-			     "the SMC asks for a sleep to cool down: CPUs and GPU slowed for at least %u s\n",
-			     APPLE_CLPC_THERMAL_HOLD_MS / 1000);
 	return NOTIFY_OK;
 }
 
@@ -6515,6 +6516,8 @@ static int apple_clpc_resume(struct device *dev)
 		clpc->soc_dpe_restored = false;
 		apple_clpc_restore_soc_dpe(clpc);
 	}
+	/* That was the sleep the SMC asked for: the pass below ends its hold. */
+	WRITE_ONCE(clpc->thermal_until, jiffies);
 	WRITE_ONCE(clpc->stopped, false);
 	/*
 	 * Clearing max_khz/adapter_khz above invalidates the cached ceilings;

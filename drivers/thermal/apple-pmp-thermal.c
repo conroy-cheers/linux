@@ -1315,6 +1315,7 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 					p->allowed_100ms_mw = p->cfg.max_allowed_mw ?:
 							      APPLE_PMP_J713_MAX_MW;
 				}
+				apple_pmp_power_smc_pressure_cap(p, now);
 				p->camfloor_mw = (fast_th.ptd_camfloor_mw >= 3000 &&
 						  fast_th.ptd_camfloor_mw < APPLE_PMP_SMC_UNCAPPED_MW) ?
 						 (int)fast_th.ptd_camfloor_mw : 0;
@@ -2054,15 +2055,15 @@ static int apple_pmp_smc_thermal_notify(struct notifier_block *nb,
 					unsigned long event, void *data)
 {
 	u64 now, epoch;
-	unsigned int events;
+	bool held;
 
 	if (event != APPLE_SMC_THERMAL_SLEEP_DEMAND)
 		return NOTIFY_DONE;
 
 	guard(mutex)(&pmp_thermal.lock);
 	now = ktime_get_ns();
+	held = apple_pmp_power_smc_pressure_active(&pmp_thermal.power, now);
 	apple_pmp_power_smc_pressure(&pmp_thermal.power, now);
-	events = pmp_thermal.power.smc_pressure_events;
 	apple_pmp_guard(8);
 	if (pmp_thermal.sensors) {
 		epoch = pmp_thermal.gpu_epoch ?: apple_pmp_gpu_epoch(pmp_thermal.sensors);
@@ -2074,8 +2075,10 @@ static int apple_pmp_smc_thermal_notify(struct notifier_block *nb,
 	}
 	WRITE_ONCE(pmp_thermal.fast_poll, true);
 	apple_pmp_poll_ensure_fast();
-	pr_warn_ratelimited("apple-pmp-thermal: SMC thermal pressure sleep demand (#%u), holding CPU/GPU at minimum for at least %llu s after the last demand. Power budget recovery can take minutes\n",
-			    events, APPLE_PMP_SMC_PRESSURE_HOLD_NS / NSEC_PER_SEC);
+	if (!held)
+		pr_warn("apple-pmp-thermal: least CPU/GPU power until the sleep the SMC asks for, or %llu s after it last did (request #%u)\n",
+			APPLE_PMP_SMC_PRESSURE_HOLD_NS / NSEC_PER_SEC,
+			pmp_thermal.power.smc_pressure_events);
 	return NOTIFY_OK;
 }
 

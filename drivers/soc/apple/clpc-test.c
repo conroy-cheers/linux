@@ -3501,13 +3501,24 @@ static void apple_clpc_thermal_demand_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 2250u);
 
-	/* A cluster that comes back online, and a sleep, queue a pass to limit it again. */
+	/* A cluster that comes back online queues a pass to limit it again. */
 	atomic_set(&clpc->policy_recreated, 0);
 	KUNIT_EXPECT_EQ(test, apple_clpc_cpu_online(0, &clpc->cpuhp_node), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+
+	/* A sleep is what the SMC asked for: the first pass after it ends the limits. */
 	atomic_set(&clpc->policy_recreated, 0);
 	KUNIT_EXPECT_EQ(test, apple_clpc_resume(dev), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX),
+			FREQ_QOS_MAX_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 0u);
+
+	/* Still too hot, and asked again. */
+	apple_clpc_test_thermal_demand(clpc);
 	apple_clpc_profile_limit(clpc);
 	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 2250u);
