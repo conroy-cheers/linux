@@ -74,6 +74,8 @@ static void cft_priv_init(struct apple_cpu_priv *priv, u8 *regs,
 	hrtimer_setup(&priv->verify_timer, apple_soc_cpufreq_verify,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
 	priv->pending_pstate = -1;
+	priv->fast_die_cap_pstate = info->max_pstate;
+	priv->lts_vcap_cap_pstate = info->max_pstate;
 	priv->cap_pstate = info->max_pstate;
 	priv->waited = true;
 	priv->expected_pstate = pstate;
@@ -992,6 +994,38 @@ static void cft_test_lazy_cap(struct kunit *test)
 	/* And is not asked again while that is pending. */
 	cft_lazy_cap(ctx, 4, 1200000, &moved);
 	KUNIT_EXPECT_EQ(test, moved, -1);
+}
+
+/* The die's limit and the voltage's: the lower one holds, whichever came last. */
+static void cft_test_lazy_cap_sources(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8140_info, 4);
+	struct apple_cpu_priv *priv = ctx->priv;
+	static const struct {
+		enum apple_cpufreq_cap_source source;
+		unsigned int cap, freq, want, want_freq;
+	} steps[] = {
+		{ APPLE_CAP_LTS_VCAP, 7, 1800000, 7, 1800000 },
+		{ APPLE_CAP_FAST_DIE, 10, 2400000, 7, 1800000 },
+		{ APPLE_CAP_FAST_DIE, 4, 1200000, 4, 1200000 },
+		{ APPLE_CAP_LTS_VCAP, 15, 3000000, 4, 1200000 },
+		{ APPLE_CAP_FAST_DIE, 15, 3000000, 15, 3000000 },
+	};
+	unsigned int freq, i;
+
+	cft_lazy_request(ctx, 4, &freq);
+	for (i = 0; i < ARRAY_SIZE(steps); i++) {
+		unsigned long flags;
+
+		local_irq_save(flags);
+		apple_soc_cpufreq_lazy_cap_source(priv, steps[i].source, steps[i].cap,
+						  steps[i].freq);
+		cft_thaw(ctx, flags);
+		KUNIT_EXPECT_EQ(test, priv->cap_pstate, steps[i].want);
+		KUNIT_EXPECT_EQ(test, priv->cap_freq, steps[i].want_freq);
+		KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)),
+				steps[i].want);
+	}
 }
 
 /* Waited-for requests own the cluster: the limit is recorded, no more. */
@@ -2007,6 +2041,8 @@ static void cft_test_lazy_policy_limits_and_handoff(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000U);
 
 	/* Dropping a pending request while BUSY under !fast_switch_enabled also restores cur. */
+	ctx->priv->fast_die_cap_pstate = soc_t6050_info.max_pstate;
+	ctx->priv->lts_vcap_cap_pstate = soc_t6050_info.max_pstate;
 	ctx->priv->cap_pstate = soc_t6050_info.max_pstate;
 	ctx->policy->fast_switch_enabled = true;
 	cft_set_cmd(ctx->regs, 7 | APPLE_DVFS_CMD_BUSY);
@@ -3862,6 +3898,8 @@ static void cft_check_clamp_table(struct kunit *test, struct cft_ctx *ctx,
 		}
 	}
 	ctx->priv->policy_bounds_valid = false;
+	ctx->priv->fast_die_cap_pstate = ctx->priv->info->max_pstate;
+	ctx->priv->lts_vcap_cap_pstate = ctx->priv->info->max_pstate;
 	ctx->priv->cap_pstate = ctx->priv->info->max_pstate;
 }
 
@@ -4143,6 +4181,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_target_bounds),
 	KUNIT_CASE(cft_test_target_cap_no_opp),
 	KUNIT_CASE(cft_test_lazy_cap),
+	KUNIT_CASE(cft_test_lazy_cap_sources),
 	KUNIT_CASE(cft_test_lazy_cap_waited),
 	KUNIT_CASE(cft_test_drain),
 	KUNIT_CASE(cft_test_set_target_lazy),
@@ -4638,6 +4677,8 @@ static void cft_live_reset_t6050(struct cpufreq_policy *policy)
 	priv->verify_deadline = 0;
 	priv->policy = policy;
 	priv->policy_bounds_valid = false;
+	priv->fast_die_cap_pstate = soc_t6050_info.max_pstate;
+	priv->lts_vcap_cap_pstate = soc_t6050_info.max_pstate;
 	priv->cap_pstate = soc_t6050_info.max_pstate;
 	priv->expected_pstate = 1;
 	priv->pending_pstate = -1;
@@ -5291,6 +5332,8 @@ static void cft_test_stats_clamp_and_race(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cft_stats_total_trans(test, policy), total + 1);
 	KUNIT_EXPECT_EQ(test, cft_stats_trans_count(test, policy, 3000000, 1200000),
 			c_3000_1200 + 1);
+	priv->fast_die_cap_pstate = soc_t6050_info.max_pstate;
+	priv->lts_vcap_cap_pstate = soc_t6050_info.max_pstate;
 	priv->cap_pstate = soc_t6050_info.max_pstate;
 
 	/*
