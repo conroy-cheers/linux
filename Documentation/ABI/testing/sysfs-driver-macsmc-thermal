@@ -1,0 +1,10 @@
+What:		/sys/bus/platform/drivers/macsmc/<dev>/uevent
+Date:		January 2027
+KernelVersion:	7.4
+Description:
+		The device sends a "change" uevent with the variable
+		SMC_EVENT=thermal-sleep when the SMC finds the machine too
+		hot and asks for a system sleep. Userspace is to suspend the
+		system, past any application that would block it. If the
+		system is still awake after 15 seconds and the SMC still
+		asks, the kernel suspends it.

@@ -140,6 +140,15 @@ struct apple_smc {
 	/* Full-wake WKTP restore deferred across a dark wake; unwind on PM_POST_SUSPEND. */
 	bool wktp_dark_pending;
 	struct notifier_block pm_nb;
+	/*
+	 * The SMC's thermal sleep requests: when the last one came, whether one is being
+	 * answered, and since when none is stale (0 during a system sleep).
+	 */
+	struct delayed_work thermal_sleep_work;
+	spinlock_t thermal_sleep_lock;
+	u64 thermal_sleep_ns;
+	u64 thermal_sleep_after_ns;
+	bool thermal_sleep_pending;
 	/* The saved scope's pmVC after ANS, and when it was answered. */
 	bool saved_pmvc_sent;
 	u64 saved_pmvc_at;
@@ -478,9 +487,9 @@ static inline void macsmc_hwmon_fans_set_target_offset(struct device *dev,
 #endif
 
 /*
- * Thermal pressure events forwarded from SMC RTKit syslog.
- * Notifier callers receive APPLE_SMC_THERMAL_SLEEP_DEMAND when the SMC
- * requests an OS thermal-pressure sleep before pulling power.
+ * Notifier callers receive APPLE_SMC_THERMAL_SLEEP_DEMAND when the SMC asks
+ * for a system sleep to cool down, before it pulls the power. macsmc sees to
+ * the sleep; thermal drivers keep the heat down until it comes.
  */
 #define APPLE_SMC_THERMAL_SLEEP_DEMAND	1UL
 

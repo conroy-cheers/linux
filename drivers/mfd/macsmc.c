@@ -626,12 +626,27 @@ static void apple_smc_end_sleep(struct apple_smc *smc)
 }
 
 /*
+ * System control: 0x75, then what to do (3: sleep) and why (1: too hot, 2: too hot for a dark
+ * wake). macOS turns the first reason into a thermal emergency sleep. The second only tells its
+ * drivers of a dark wake to finish, and Linux ends its dark wakes by itself.
+ */
+#define SMC_EV_SLEEP_OVERTEMP	0x750301
+
+static bool apple_smc_event_is_thermal_sleep(u32 event)
+{
+	return event >> 8 == SMC_EV_SLEEP_OVERTEMP;
+}
+
+/*
  * An event wakes the SoC by waiting in the outbox. This one has just been read, so nothing would
  * end the sleep the SMC was told of: refuse it, while that is possible. After a firmware wake
  * there is none left to refuse, and a wakeup would make a dark wake a full one.
  */
-static void apple_smc_event_taken(struct apple_smc *smc)
+static void apple_smc_event_taken(struct apple_smc *smc, u32 event)
 {
+	/* A request to sleep has nothing to wake for. */
+	if (apple_smc_event_is_thermal_sleep(event))
+		return;
 	atomic_inc(&smc->notifications);
 	if (READ_ONCE(smc->sleep_told) && !pm_resume_via_firmware())
 		apple_smc_end_sleep(smc);
@@ -660,7 +675,7 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 		}
 		complete(&smc->init_done);
 	} else if (FIELD_GET(SMC_MSG, message) == SMC_MSG_NOTIFICATION) {
-		apple_smc_event_taken(smc);
+		apple_smc_event_taken(smc, FIELD_GET(SMC_DATA, message));
 		/* Handle these in the RTKit worker thread */
 		return false;
 	} else {
@@ -689,6 +704,99 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 	return true;
 }
 
+static BLOCKING_NOTIFIER_HEAD(apple_smc_thermal_notifiers);
+
+/*
+ * The SMC repeats its request once a second for as long as it is too hot. Userspace gets the
+ * first SMC_THERMAL_SLEEP_GRACE_MS to put the system to sleep its own way, with its session
+ * locked. If it doesn't, sleep without it: the SMC's next step is to cut the power.
+ */
+#define SMC_THERMAL_SLEEP_GRACE_MS	15000
+/* Without another request for this long, it has cooled down. */
+#define SMC_THERMAL_SLEEP_STALE_NS	(5ULL * NSEC_PER_SEC)
+/* A request from before a wake can still arrive after it. A new one follows in a second. */
+#define SMC_THERMAL_SLEEP_SETTLE_NS	(2ULL * NSEC_PER_SEC)
+
+static void apple_smc_thermal_sleep_uevent(struct apple_smc *smc)
+{
+	char *envp[] = { "SMC_EVENT=thermal-sleep", NULL };
+
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_thermal_sleep_uevent, smc);
+
+	kobject_uevent_env(&smc->dev->kobj, KOBJ_CHANGE, envp);
+}
+
+static int apple_smc_thermal_sleep_enter(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_thermal_sleep_enter, smc);
+
+	return pm_suspend(pm_suspend_default_s2idle() ? PM_SUSPEND_TO_IDLE : PM_SUSPEND_MEM);
+}
+
+static void apple_smc_thermal_sleep_request(struct apple_smc *smc)
+{
+	u64 now = ktime_get_ns();
+	bool first;
+
+	scoped_guard(spinlock_irqsave, &smc->thermal_sleep_lock) {
+		if (!smc->thermal_sleep_after_ns || now < smc->thermal_sleep_after_ns)
+			return;
+		smc->thermal_sleep_ns = now;
+		first = !smc->thermal_sleep_pending;
+		smc->thermal_sleep_pending = true;
+	}
+
+	blocking_notifier_call_chain(&apple_smc_thermal_notifiers,
+				     APPLE_SMC_THERMAL_SLEEP_DEMAND, smc);
+	if (!first)
+		return;
+
+	dev_crit(smc->dev, "too hot: the SMC asks for a system sleep\n");
+	apple_smc_thermal_sleep_uevent(smc);
+	/* Not a freezable queue: the work can be what freezes them. */
+	mod_delayed_work(system_dfl_long_wq, &smc->thermal_sleep_work,
+			 msecs_to_jiffies(SMC_THERMAL_SLEEP_GRACE_MS));
+}
+
+static void apple_smc_thermal_sleep_work(struct work_struct *work)
+{
+	struct apple_smc *smc = container_of(to_delayed_work(work), struct apple_smc,
+					     thermal_sleep_work);
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &smc->thermal_sleep_lock) {
+		bool wanted = smc->thermal_sleep_pending && smc->thermal_sleep_after_ns &&
+			      ktime_get_ns() - smc->thermal_sleep_ns < SMC_THERMAL_SLEEP_STALE_NS;
+
+		smc->thermal_sleep_pending = false;
+		if (!wanted)
+			return;
+	}
+
+	dev_crit(smc->dev, "still too hot and awake: sleeping now\n");
+	ret = apple_smc_thermal_sleep_enter(smc);
+	if (ret)
+		dev_err(smc->dev, "the thermal sleep failed: %d\n", ret);
+}
+
+/* A sleep answers the requests so far. As macOS does, take none until it is over. */
+static void apple_smc_thermal_sleep_pm(struct apple_smc *smc, bool asleep)
+{
+	guard(spinlock_irqsave)(&smc->thermal_sleep_lock);
+	smc->thermal_sleep_pending = false;
+	smc->thermal_sleep_after_ns = asleep ? 0 : ktime_get_ns() + SMC_THERMAL_SLEEP_SETTLE_NS;
+}
+
+static void apple_smc_thermal_sleep_cancel(void *data)
+{
+	struct apple_smc *smc = data;
+
+	/* The SMC can still ask, but nothing queues the work again. */
+	disable_delayed_work_sync(&smc->thermal_sleep_work);
+}
+
 static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message,
 				 u64 received_ns)
 {
@@ -704,11 +812,14 @@ static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message,
 		return;
 	}
 
+	if (apple_smc_event_is_thermal_sleep(FIELD_GET(SMC_DATA, message))) {
+		apple_smc_thermal_sleep_request(smc);
+		return;
+	}
+
 	blocking_notifier_call_chain(&smc->event_handlers, FIELD_GET(SMC_DATA, message),
 				     &received_ns);
 }
-
-static BLOCKING_NOTIFIER_HEAD(apple_smc_thermal_notifiers);
 
 int apple_smc_register_thermal_notifier(struct notifier_block *nb)
 {
@@ -722,6 +833,7 @@ int apple_smc_unregister_thermal_notifier(struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(apple_smc_unregister_thermal_notifier);
 
+/* The SMC's log names the same request, should its event go missing. */
 static bool apple_smc_syslog_is_thermal_sleep(const char *context, const char *message)
 {
 	if (!message)
@@ -736,14 +848,8 @@ static void apple_smc_rtkit_syslog_rx(void *cookie, const char *context,
 {
 	struct apple_smc *smc = cookie;
 
-	if (!apple_smc_syslog_is_thermal_sleep(context, message))
-		return;
-
-	if (smc && smc->dev)
-		dev_warn_ratelimited(smc->dev,
-				     "SMC thermal pressure sleep demand received; notifying thermal drivers\n");
-	blocking_notifier_call_chain(&apple_smc_thermal_notifiers,
-				     APPLE_SMC_THERMAL_SLEEP_DEMAND, smc);
+	if (apple_smc_syslog_is_thermal_sleep(context, message))
+		apple_smc_thermal_sleep_request(smc);
 }
 
 static const struct apple_rtkit_ops apple_smc_rtkit_ops = {
@@ -786,6 +892,8 @@ static void apple_smc_init_state(struct apple_smc *smc)
 	init_completion(&smc->init_done);
 	init_completion(&smc->cmd_done);
 	BLOCKING_INIT_NOTIFIER_HEAD(&smc->event_handlers);
+	spin_lock_init(&smc->thermal_sleep_lock);
+	INIT_DELAYED_WORK(&smc->thermal_sleep_work, apple_smc_thermal_sleep_work);
 	smc->boot_stage = APPLE_SMC_BOOTING;
 }
 
@@ -1043,6 +1151,11 @@ static int apple_smc_probe(struct platform_device *pdev)
 		return ret;
 
 	apple_smc_probe_wktp(smc);
+
+	ret = devm_add_action_or_reset(dev, apple_smc_thermal_sleep_cancel, smc);
+	if (ret)
+		return ret;
+	apple_smc_thermal_sleep_pm(smc, false);
 
 	smc->pm_nb.notifier_call = apple_smc_pm_notify;
 	ret = register_pm_notifier(&smc->pm_nb);
@@ -2924,6 +3037,10 @@ static int apple_smc_pm_notify(struct notifier_block *nb, unsigned long action, 
 {
 	struct apple_smc *smc = container_of(nb, struct apple_smc, pm_nb);
 
+	if (action == PM_SUSPEND_PREPARE || action == PM_HIBERNATION_PREPARE)
+		apple_smc_thermal_sleep_pm(smc, true);
+	else if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION)
+		apple_smc_thermal_sleep_pm(smc, false);
 	if (action == PM_POST_SUSPEND)
 		apple_smc_pm_post_suspend(smc);
 	return NOTIFY_DONE;

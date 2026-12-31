@@ -33,6 +33,8 @@ struct macsmc_test_context {
 	/* RTKit took an event out of it. */
 	bool event;
 	int idle_result;
+	/* Thermal sleeps told to userspace, and entered without it. */
+	unsigned int thermal_uevents, thermal_sleeps;
 	/* Sleeps ended for an event that was read. */
 	unsigned int ended;
 	/* The wait for a quiet port: its steps, and up to which one events come. */
@@ -1861,6 +1863,117 @@ static int macsmc_thermal_test_cb(struct notifier_block *nb, unsigned long event
 	return NOTIFY_OK;
 }
 
+#define MACSMC_TEST_SLEEP_EVENT(reason)	\
+	(FIELD_PREP(SMC_DATA, 0x75030000 | (reason) << 8) | SMC_MSG_NOTIFICATION)
+
+static void macsmc_test_thermal_uevent(struct apple_smc *smc)
+{
+	container_of(smc, struct macsmc_test_context, smc)->thermal_uevents++;
+}
+
+static int macsmc_test_thermal_enter(struct apple_smc *smc)
+{
+	container_of(smc, struct macsmc_test_context, smc)->thermal_sleeps++;
+	/* As pm_suspend() does, from within the work. */
+	apple_smc_thermal_sleep_pm(smc, true);
+	apple_smc_thermal_sleep_pm(smc, false);
+	return 0;
+}
+
+static void macsmc_test_thermal_exit(void *smc)
+{
+	apple_smc_thermal_sleep_cancel(smc);
+}
+
+/* A device awake for long enough to take requests. */
+static void macsmc_test_thermal_init(struct kunit *test, struct macsmc_test_context *ctx)
+{
+	struct apple_smc *smc = &ctx->smc;
+
+	macsmc_test_attach_dev(test, ctx);
+	BLOCKING_INIT_NOTIFIER_HEAD(&smc->event_handlers);
+	spin_lock_init(&smc->thermal_sleep_lock);
+	INIT_DELAYED_WORK(&smc->thermal_sleep_work, apple_smc_thermal_sleep_work);
+	kunit_activate_static_stub(test, apple_smc_thermal_sleep_uevent,
+				   macsmc_test_thermal_uevent);
+	kunit_activate_static_stub(test, apple_smc_thermal_sleep_enter,
+				   macsmc_test_thermal_enter);
+	smc->thermal_sleep_after_ns = 1;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, macsmc_test_thermal_exit, smc), 0);
+}
+
+static void macsmc_test_thermal_event(struct apple_smc *smc, unsigned int reason)
+{
+	u64 msg = MACSMC_TEST_SLEEP_EVENT(reason);
+
+	if (!apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT, msg))
+		apple_smc_rtkit_recv(smc, SMC_ENDPOINT, msg, 0);
+}
+
+/* The end of userspace's time. Not in a worker, where the stubs don't apply. */
+static void macsmc_test_thermal_timeout(struct apple_smc *smc)
+{
+	cancel_delayed_work_sync(&smc->thermal_sleep_work);
+	apple_smc_thermal_sleep_work(&smc->thermal_sleep_work.work);
+}
+
+/* The SMC's request to sleep: userspace's to answer, and the driver's if it doesn't. */
+static void macsmc_thermal_sleep_event_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct macsmc_thermal_test_sub sub = {
+		.nb.notifier_call = macsmc_thermal_test_cb,
+	};
+	struct apple_smc *smc = &ctx->smc;
+
+	macsmc_test_thermal_init(test, ctx);
+	KUNIT_ASSERT_EQ(test, apple_smc_register_thermal_notifier(&sub.nb), 0);
+
+	/* Too hot for a dark wake: no reason to end a full one. */
+	macsmc_test_thermal_event(smc, 2);
+	KUNIT_EXPECT_EQ(test, sub.calls, 0U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&smc->thermal_sleep_work));
+
+	/* Each request reaches the thermal drivers, and the first one userspace. */
+	macsmc_test_thermal_event(smc, 1);
+	macsmc_test_thermal_event(smc, 1);
+	KUNIT_EXPECT_EQ(test, sub.calls, 2U);
+	KUNIT_EXPECT_EQ(test, sub.last_event, APPLE_SMC_THERMAL_SLEEP_DEMAND);
+	KUNIT_EXPECT_EQ(test, ctx->thermal_uevents, 1U);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&smc->thermal_sleep_work));
+
+	/* Nobody slept, and the SMC still asks. */
+	macsmc_test_thermal_timeout(smc);
+	KUNIT_EXPECT_EQ(test, ctx->thermal_sleeps, 1U);
+
+	/* Left over from before the wake. */
+	macsmc_test_thermal_event(smc, 1);
+	KUNIT_EXPECT_EQ(test, sub.calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->thermal_uevents, 1U);
+
+	/* Too hot again later, and userspace sleeps in time. */
+	smc->thermal_sleep_after_ns = 1;
+	macsmc_test_thermal_event(smc, 1);
+	KUNIT_EXPECT_EQ(test, ctx->thermal_uevents, 2U);
+	apple_smc_thermal_sleep_pm(smc, true);
+	macsmc_test_thermal_event(smc, 1);
+	KUNIT_EXPECT_EQ(test, sub.calls, 3U);
+	apple_smc_thermal_sleep_pm(smc, false);
+	macsmc_test_thermal_timeout(smc);
+	KUNIT_EXPECT_EQ(test, ctx->thermal_sleeps, 1U);
+
+	/* Or it cools down by itself. */
+	smc->thermal_sleep_after_ns = 1;
+	macsmc_test_thermal_event(smc, 1);
+	KUNIT_EXPECT_EQ(test, ctx->thermal_uevents, 3U);
+	smc->thermal_sleep_ns -= SMC_THERMAL_SLEEP_STALE_NS;
+	macsmc_test_thermal_timeout(smc);
+	KUNIT_EXPECT_EQ(test, ctx->thermal_sleeps, 1U);
+	KUNIT_EXPECT_FALSE(test, smc->thermal_sleep_pending);
+
+	KUNIT_EXPECT_EQ(test, apple_smc_unregister_thermal_notifier(&sub.nb), 0);
+}
+
 static void macsmc_thermal_sleep_syslog_test(struct kunit *test)
 {
 	struct macsmc_test_context *ctx = test->priv;
@@ -1868,6 +1981,7 @@ static void macsmc_thermal_sleep_syslog_test(struct kunit *test)
 		.nb.notifier_call = macsmc_thermal_test_cb,
 	};
 
+	macsmc_test_thermal_init(test, ctx);
 	KUNIT_ASSERT_EQ(test, apple_smc_register_thermal_notifier(&sub.nb), 0);
 
 	/* Unrelated SMC syslog messages must not trigger thermal pressure cut. */
@@ -1884,6 +1998,10 @@ static void macsmc_thermal_sleep_syslog_test(struct kunit *test)
 				  "systemctl: sleep OS (1)");
 	KUNIT_EXPECT_EQ(test, sub.calls, 2U);
 	KUNIT_EXPECT_EQ(test, sub.last_event, APPLE_SMC_THERMAL_SLEEP_DEMAND);
+
+	/* One request in the log and as an event is one sleep. */
+	macsmc_test_thermal_event(&ctx->smc, 1);
+	KUNIT_EXPECT_EQ(test, ctx->thermal_uevents, 1U);
 
 	KUNIT_EXPECT_EQ(test, apple_smc_unregister_thermal_notifier(&sub.nb), 0);
 }
@@ -2224,6 +2342,9 @@ static void macsmc_told_event_test(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, apple_smc_sleep_commit(smc), 0);
 	KUNIT_EXPECT_EQ(test, ctx->ended, 0U);
+	/* A request to sleep doesn't end one. */
+	apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT, MACSMC_TEST_SLEEP_EVENT(1));
+	KUNIT_EXPECT_EQ(test, ctx->ended, 0U);
 	macsmc_test_event(test, smc);
 	KUNIT_EXPECT_EQ(test, ctx->ended, 1U);
 
@@ -2458,6 +2579,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
 	KUNIT_CASE(macsmc_write_noirq_polled_refcount_test),
+	KUNIT_CASE(macsmc_thermal_sleep_event_test),
 	KUNIT_CASE(macsmc_thermal_sleep_syslog_test),
 	KUNIT_CASE(macsmc_key_index_test),
 	KUNIT_CASE(macsmc_key_error_test),
