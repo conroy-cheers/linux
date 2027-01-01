@@ -34,6 +34,7 @@
 #include <linux/kref.h>
 #include <linux/ktime.h>
 #include <linux/of_platform.h>
+#include <linux/perf_event.h>
 #include <linux/percpu.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -84,6 +85,13 @@
 #define APPLE_CLPC_STALL_MASK48		GENMASK_ULL(47, 0)
 #define APPLE_CLPC_STALL_OVF_BIT	BIT_ULL(47)
 #define APPLE_CLPC_FAB_MEM_SEP_MAX	3U
+/* A cluster stalled on memory this much of the time gets the fabric to match. */
+#define APPLE_CLPC_FAB_MEM_SEP_STALL_PPM	500000U
+#define APPLE_CLPC_STALL_FILTER_US	10000
+#define APPLE_CLPC_STALL_GRACE_US	150000U
+#define APPLE_CLPC_STALL_MIN_CYCLES	1024U
+/* Busy share below which a cluster does not count as running */
+#define APPLE_CLPC_RESIDENCY_PCT	5U
 
 #ifdef CONFIG_ARM64
 #define SYS_APPLE_STALL_CTRL0		sys_reg(3, 1, 15, 0, 3)
@@ -121,22 +129,93 @@ module_param(enable_coh_freq_limit, bool, 0644);
 MODULE_PARM_DESC(enable_coh_freq_limit,
 		 "Enable AppleT8132CLPC coherency-stall CPU frequency ceiling");
 
+/* What a CPU has counted since the sampler was enabled; only ever grows. */
+struct apple_clpc_stall_count {
+	u64 stall[5];
+	u64 cycles;
+	u64 insns;
+};
+
+/*
+ * @acc, @last and the baselines are written on their own CPU with interrupts
+ * off. @seq lets the sampler read @acc from another CPU.
+ */
 struct apple_clpc_stall_pcpu {
 	call_single_data_t csd;
 	atomic_t csd_busy;
+	seqcount_t seq;
+	bool on;
 	bool valid;
-	u64 last_ns;
+	/* In a deep idle state, with everything up to it already in @acc */
+	bool asleep;
 	u64 last[5];
-	u64 delta[5];
-	u32 freq_khz;
+	u64 last_cycles;
+	u64 last_insns;
+	struct apple_clpc_stall_count acc;
+	struct perf_event *cycles;
+	struct perf_event *insns;
+};
+
+/* One pass's input for a cluster. */
+struct apple_clpc_stall_pass {
+	struct apple_clpc_stall_count d;
+	/* Energy over the counted interval, and power over the last one */
+	u64 energy_pj;
+	unsigned int power_mw;
+	unsigned int busy;
+	u32 dt_us;
+};
+
+/* Filtered inputs and controller state of a cluster. Ratios are in ppm. */
+struct apple_clpc_stall_state {
 	u32 mem_ppm;
 	u32 soc_ppm;
 	u32 coh_ppm;
-	u64 samples;
+	u32 epi_fj;
+	u32 energy_ppm;
+	u32 weight_ppm;
+	int mem_effort;
+	int soc_effort;
+	u32 idle_us;
+};
+
+struct apple_clpc_stall_gain {
+	u32 target_ppm;
+	/* Integral gains per 10 ms, in thousandths */
+	u32 ki_up_milli;
+	u32 ki_down_milli;
+};
+
+struct apple_clpc_stall_tune {
+	u32 power_low_mw, power_high_mw;
+	u32 epi_low_fj, epi_high_fj;
+	struct apple_clpc_stall_gain mem, soc;
+};
+
+/*
+ * AppleT8132CLPC's values, with what the J713 device tree overrides. Apple
+ * gives the power thresholds as energy per 4 ms: 2.0 and 3.5 mJ for the E
+ * cluster, 6.5 and 11.0 mJ for the P cluster.
+ */
+static const struct apple_clpc_stall_tune apple_clpc_stall_tune_e = {
+	.power_low_mw = 500, .power_high_mw = 875,
+	.epi_low_fj = 200000, .epi_high_fj = 250000,
+	.mem = { .target_ppm = 300000, .ki_up_milli = 500, .ki_down_milli = 10000 },
+	.soc = { .target_ppm = 300000, .ki_up_milli = 10000, .ki_down_milli = 50000 },
+};
+
+static const struct apple_clpc_stall_tune apple_clpc_stall_tune_p = {
+	.power_low_mw = 1625, .power_high_mw = 2750,
+	.epi_low_fj = 600000, .epi_high_fj = 1000000,
+	.mem = { .target_ppm = 5000, .ki_up_milli = 50000, .ki_down_milli = 10000 },
+	.soc = { .target_ppm = 5000, .ki_up_milli = 50000, .ki_down_milli = 10000 },
 };
 
 static DEFINE_PER_CPU(struct apple_clpc_stall_pcpu, apple_clpc_stall_cpu);
-static void apple_clpc_stall_enable_ipi(void *info);
+/* Serializes giving CPUs their events and taking them back. */
+static DEFINE_MUTEX(apple_clpc_stall_lock);
+static int apple_clpc_stall_cpu_start(unsigned int cpu);
+static void apple_clpc_stall_cpu_stop(unsigned int cpu);
 
 static bool apple_clpc_cpu_has_impdef(void)
 {
@@ -657,17 +736,17 @@ struct apple_clpc {
 	u64 uncore_last_ns;
 	/* Phase 2B: CoreMemStallSampler (s3_1_c15_c{0..2,8..12}_3 + CPU_PM_EXIT) */
 	bool stall_enabled;
+	/* Some online CPU has no events yet; when to try again */
+	bool stall_missing;
+	unsigned long stall_retry;
 	struct notifier_block stall_pm_nb;
 	bool stall_pm_added;
 	bool stall_have_data[APPLE_CLPC_MAX_CLUSTERS];
-	u64 stall_raw_d[APPLE_CLPC_MAX_CLUSTERS][5];
-	u32 stall_mem_ppm[APPLE_CLPC_MAX_CLUSTERS];
-	u32 stall_soc_ppm[APPLE_CLPC_MAX_CLUSTERS];
-	u32 stall_coh_ppm[APPLE_CLPC_MAX_CLUSTERS];
-	int stall_mem_i[APPLE_CLPC_MAX_CLUSTERS];
-	int stall_soc_i[APPLE_CLPC_MAX_CLUSTERS];
-	int stall_mem_eff[APPLE_CLPC_MAX_CLUSTERS];
-	int stall_soc_eff[APPLE_CLPC_MAX_CLUSTERS];
+	struct apple_clpc_stall_count stall_last[APPLE_CLPC_MAX_CLUSTERS];
+	struct apple_clpc_stall_pass stall_pass[APPLE_CLPC_MAX_CLUSTERS];
+	struct apple_clpc_stall_state stall[APPLE_CLPC_MAX_CLUSTERS];
+	u64 stall_ticks[APPLE_CLPC_MAX_CLUSTERS];
+	u64 stall_prev_pj[APPLE_CLPC_MAX_CLUSTERS];
 	unsigned int stall_req[APPLE_CLPC_MAX_CLUSTERS][APPLE_CLPC_RAILS];
 	u64 stall_last_ns;
 	/* PMCVoterInterface idle-gated votes: 0=E-clusters, 1=P-clusters, 2=ANE, 3=GPU/Sys */
@@ -1864,10 +1943,11 @@ static int apple_clpc_cpu_online(unsigned int cpu, struct hlist_node *node)
 	if (!clpc)
 		return 0;
 
-	if (apple_clpc_wants_memstall(clpc)) {
-		bool on = true;
-
-		smp_call_function_single(cpu, apple_clpc_stall_enable_ipi, &on, 1);
+	if (apple_clpc_wants_memstall(clpc) && !READ_ONCE(clpc->stopped)) {
+		guard(mutex)(&apple_clpc_stall_lock);
+		/* Events from before the CPU went down do not count again. */
+		apple_clpc_stall_cpu_stop(cpu);
+		apple_clpc_stall_cpu_start(cpu);
 	}
 
 	/*
@@ -1906,7 +1986,11 @@ static int apple_clpc_cpu_down(unsigned int cpu, struct hlist_node *node)
 	struct apple_clpc *clpc = hlist_entry_safe(node, struct apple_clpc,
 						   cpuhp_node);
 
-	if (!clpc || !clpc->idle_timers)
+	if (!clpc)
+		return 0;
+	scoped_guard(mutex, &apple_clpc_stall_lock)
+		apple_clpc_stall_cpu_stop(cpu);
+	if (!clpc->idle_timers)
 		return 0;
 
 	/* Delete before CPU teardown migrates the pinned timer elsewhere. */
@@ -4022,7 +4106,8 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 			if (READ_ONCE(enable_coh_freq_limit) &&
 			    clpc->stall_enabled && clpc->stall_have_data[i] &&
 			    cl->busy >= 15U) {
-				u32 coh = clpc->stall_coh_ppm[i];
+				/* The limits are for a share of all time, not of busy time. */
+				u32 coh = clpc->stall[i].coh_ppm / 100 * cl->busy;
 
 				if (coh >= 150000U) {
 					u32 excess = min_t(u32, coh - 150000U, 300000U);
@@ -4424,253 +4509,472 @@ static void apple_clpc_stall_config_local(bool enable)
 #endif
 }
 
-static void apple_clpc_stall_sample_local(struct apple_clpc_stall_pcpu *p)
-{
 #ifdef CONFIG_ARM64
-	u64 now_ns = ktime_get_mono_fast_ns();
-	u64 dt_ns = p->valid && now_ns > p->last_ns ? now_ns - p->last_ns : 0;
-	u64 cur[5], d[5];
-	u32 freq_khz = READ_ONCE(p->freq_khz);
-	unsigned int i;
-
+static void apple_clpc_stall_read(u64 *cur)
+{
 	cur[0] = read_sysreg_s(SYS_APPLE_STALL_CNT0);
 	cur[1] = read_sysreg_s(SYS_APPLE_STALL_CNT1);
 	cur[2] = read_sysreg_s(SYS_APPLE_STALL_CNT2);
 	cur[3] = read_sysreg_s(SYS_APPLE_STALL_CNT3);
 	cur[4] = read_sysreg_s(SYS_APPLE_STALL_CNT4);
-
-	for (i = 0; i < 5; i++) {
-		d[i] = (cur[i] - p->last[i]) & APPLE_CLPC_STALL_MASK48;
-		if (cur[i] & APPLE_CLPC_STALL_OVF_BIT) {
-			switch (i) {
-			case 0:
-				write_sysreg_s(0ULL, SYS_APPLE_STALL_CNT0);
-				break;
-			case 1:
-				write_sysreg_s(0ULL, SYS_APPLE_STALL_CNT1);
-				break;
-			case 2:
-				write_sysreg_s(0ULL, SYS_APPLE_STALL_CNT2);
-				break;
-			case 3:
-				write_sysreg_s(0ULL, SYS_APPLE_STALL_CNT3);
-				break;
-			case 4:
-				write_sysreg_s(0ULL, SYS_APPLE_STALL_CNT4);
-				break;
-			}
-			p->last[i] = 0;
-		} else {
-			p->last[i] = cur[i];
-		}
-	}
-	p->last_ns = now_ns;
-
-	if (p->valid && dt_ns >= 100000ULL && dt_ns <= 500000000ULL) {
-		/*
-		 * Exact AppleT8132CLPC CoreMemStallSampler:
-		 *   ctrl0[31:0]=0x3 enables the 5 dedicated stall counters:
-		 *     c0 (c8_3,  0x000c7847) = LLC/L2 stall cycles
-		 *     c1 (c9_3,  0x000c7841) = SoC/Fabric stall cycles
-		 *     c2 (c10_3, 0x00000805) = DRAM/Memory stall cycles
-		 *     c3 (c11_3, 0x0000080d) = Coherency stall cycles
-		 *     c4 (c12_3)             = Aux stall counter
-		 *   Denominator = elapsed core cycles (dt_ns * freq_khz / 1e6),
-		 *   avoiding any conflict with apple_m1_cpu_pmu (s3_2_c15_*).
-		 *   soc_stall = (c1 + c0) / cycles
-		 *   mem_stall = (c2 + c0) / cycles
-		 *   coh_stall = c3 / cycles
-		 */
-		u64 cycles = div64_u64(dt_ns * (u64)(freq_khz ?: 1000000U), 1000000ULL);
-
-		if (cycles >= 1024ULL) {
-			u64 soc_r = div64_u64((d[1] + d[0]) * 1000000ULL, cycles);
-			u64 mem_r = div64_u64((d[2] + d[0]) * 1000000ULL, cycles);
-			u64 coh_r = div64_u64(d[3] * 1000000ULL, cycles);
-
-			for (i = 0; i < 5; i++)
-				WRITE_ONCE(p->delta[i], d[i]);
-			WRITE_ONCE(p->soc_ppm, (u32)min_t(u64, soc_r, 1000000ULL));
-			WRITE_ONCE(p->mem_ppm, (u32)min_t(u64, mem_r, 1000000ULL));
-			WRITE_ONCE(p->coh_ppm, (u32)min_t(u64, coh_r, 1000000ULL));
-			WRITE_ONCE(p->samples, p->samples + 1);
-		}
-	}
-	p->valid = true;
-#endif
 }
 
-static void apple_clpc_stall_enable_ipi(void *info)
+static void apple_clpc_stall_clear(unsigned int i)
 {
-	bool on = *(bool *)info;
-	struct apple_clpc_stall_pcpu *p = this_cpu_ptr(&apple_clpc_stall_cpu);
+	switch (i) {
+	case 0:
+		write_sysreg_s(0ULL, SYS_APPLE_STALL_CNT0);
+		break;
+	case 1:
+		write_sysreg_s(0ULL, SYS_APPLE_STALL_CNT1);
+		break;
+	case 2:
+		write_sysreg_s(0ULL, SYS_APPLE_STALL_CNT2);
+		break;
+	case 3:
+		write_sysreg_s(0ULL, SYS_APPLE_STALL_CNT3);
+		break;
+	case 4:
+		write_sysreg_s(0ULL, SYS_APPLE_STALL_CNT4);
+		break;
+	}
+}
+#else
+static void apple_clpc_stall_read(u64 *cur)
+{
+	memset(cur, 0, 5 * sizeof(*cur));
+}
 
-	p->valid = false;
-	WRITE_ONCE(p->mem_ppm, 0);
-	WRITE_ONCE(p->soc_ppm, 0);
-	WRITE_ONCE(p->coh_ppm, 0);
-	apple_clpc_stall_config_local(on);
-	if (on)
-		apple_clpc_stall_sample_local(p);
+static void apple_clpc_stall_clear(unsigned int i) { }
+#endif
+
+/*
+ * Add what this CPU counted since its last call to @p->acc. Runs on @p's CPU
+ * with interrupts off, also from the idle path.
+ *
+ *   c0 (c8_3,  0x000c7847) = LLC/L2 stall cycles
+ *   c1 (c9_3,  0x000c7841) = SoC/Fabric stall cycles
+ *   c2 (c10_3, 0x00000805) = DRAM/Memory stall cycles
+ *   c3 (c11_3, 0x0000080d) = Coherency stall cycles
+ *   c4 (c12_3)             = Aux stall counter
+ */
+static void apple_clpc_stall_sample_local(struct apple_clpc_stall_pcpu *p)
+{
+	u64 cur[5], cycles, insns;
+	unsigned int i;
+
+	if (!p->on || p->asleep)
+		return;
+	if (perf_event_read_local(p->cycles, &cycles, NULL, NULL) ||
+	    perf_event_read_local(p->insns, &insns, NULL, NULL)) {
+		/* The event lost its counter: start over if it gets one back. */
+		WRITE_ONCE(p->valid, false);
+		return;
+	}
+	apple_clpc_stall_read(cur);
+	if (p->valid) {
+		raw_write_seqcount_begin(&p->seq);
+		for (i = 0; i < 5; i++)
+			p->acc.stall[i] += (cur[i] - p->last[i]) & APPLE_CLPC_STALL_MASK48;
+		p->acc.cycles += cycles - p->last_cycles;
+		p->acc.insns += insns - p->last_insns;
+		raw_write_seqcount_end(&p->seq);
+	}
+	for (i = 0; i < 5; i++) {
+		if (cur[i] & APPLE_CLPC_STALL_OVF_BIT) {
+			apple_clpc_stall_clear(i);
+			cur[i] = 0;
+		}
+		p->last[i] = cur[i];
+	}
+	p->last_cycles = cycles;
+	p->last_insns = insns;
+	WRITE_ONCE(p->valid, true);
 }
 
 static void apple_clpc_stall_sample_ipi(void *info)
 {
 	struct apple_clpc_stall_pcpu *p = info;
 
-	if (READ_ONCE(enable_mem_stall_sampler))
-		apple_clpc_stall_sample_local(p);
+	apple_clpc_stall_sample_local(p);
 	atomic_set_release(&p->csd_busy, 0);
 }
 
+/*
+ * A deep idle state loses the stall counters. Take what they hold on the way
+ * in, so that the sampler need not wake the CPU for it, and start from the
+ * restarted counters on the way out. The PMU driver keeps the perf events.
+ */
 static int apple_clpc_stall_pm_notify(struct notifier_block *nb,
 				      unsigned long cmd, void *v)
 {
-	if (cmd == CPU_PM_EXIT && READ_ONCE(enable_mem_stall_sampler)) {
-		struct apple_clpc_stall_pcpu *p = this_cpu_ptr(&apple_clpc_stall_cpu);
+	struct apple_clpc_stall_pcpu *p = this_cpu_ptr(&apple_clpc_stall_cpu);
 
-		p->valid = false;
-		apple_clpc_stall_config_local(true);
+	if (!p->on)
+		return NOTIFY_OK;
+	switch (cmd) {
+	case CPU_PM_ENTER:
 		apple_clpc_stall_sample_local(p);
+		WRITE_ONCE(p->asleep, true);
+		break;
+	case CPU_PM_ENTER_FAILED:
+		WRITE_ONCE(p->asleep, false);
+		break;
+	case CPU_PM_EXIT:
+		apple_clpc_stall_config_local(true);
+		apple_clpc_stall_read(p->last);
+		WRITE_ONCE(p->asleep, false);
+		break;
 	}
 	return NOTIFY_OK;
 }
 
+static void apple_clpc_stall_stop_ipi(void *info)
+{
+	struct apple_clpc_stall_pcpu *p = this_cpu_ptr(&apple_clpc_stall_cpu);
+
+	WRITE_ONCE(p->on, false);
+	WRITE_ONCE(p->valid, false);
+	apple_clpc_stall_config_local(false);
+}
+
+static void apple_clpc_stall_cpu_stop(unsigned int cpu)
+{
+	struct apple_clpc_stall_pcpu *p = per_cpu_ptr(&apple_clpc_stall_cpu, cpu);
+
+	lockdep_assert_held(&apple_clpc_stall_lock);
+	if (!p->cycles)
+		return;
+	/* An offline CPU runs neither the IPI nor the idle path. */
+	if (smp_call_function_single(cpu, apple_clpc_stall_stop_ipi, NULL, 1)) {
+		WRITE_ONCE(p->on, false);
+		WRITE_ONCE(p->valid, false);
+	}
+	perf_event_release_kernel(p->insns);
+	perf_event_release_kernel(p->cycles);
+	p->insns = NULL;
+	p->cycles = NULL;
+}
+
+#ifdef CONFIG_PERF_EVENTS
+static void apple_clpc_stall_start_ipi(void *info)
+{
+	struct apple_clpc_stall_pcpu *p = this_cpu_ptr(&apple_clpc_stall_cpu);
+
+	p->valid = false;
+	p->asleep = false;
+	apple_clpc_stall_config_local(true);
+	WRITE_ONCE(p->on, true);
+	apple_clpc_stall_sample_local(p);
+}
+
+/*
+ * macOS reads cycles and instructions from the fixed counters. The PMU driver
+ * owns them here, so ask perf for a pinned event of each.
+ */
+static int apple_clpc_stall_cpu_start(unsigned int cpu)
+{
+	struct apple_clpc_stall_pcpu *p = per_cpu_ptr(&apple_clpc_stall_cpu, cpu);
+	struct perf_event_attr attr = {
+		.type = PERF_TYPE_HARDWARE,
+		.size = sizeof(attr),
+		.config = PERF_COUNT_HW_CPU_CYCLES,
+		.pinned = 1,
+	};
+	struct perf_event *cycles, *insns;
+	int ret;
+
+	lockdep_assert_held(&apple_clpc_stall_lock);
+	if (p->cycles)
+		return 0;
+	cycles = perf_event_create_kernel_counter(&attr, cpu, NULL, NULL, NULL);
+	if (IS_ERR(cycles))
+		return PTR_ERR(cycles);
+	attr.config = PERF_COUNT_HW_INSTRUCTIONS;
+	insns = perf_event_create_kernel_counter(&attr, cpu, NULL, NULL, NULL);
+	if (IS_ERR(insns)) {
+		perf_event_release_kernel(cycles);
+		return PTR_ERR(insns);
+	}
+	p->cycles = cycles;
+	p->insns = insns;
+	ret = smp_call_function_single(cpu, apple_clpc_stall_start_ipi, NULL, 1);
+	if (ret)
+		apple_clpc_stall_cpu_stop(cpu);
+	return ret;
+}
+#else
+static int apple_clpc_stall_cpu_start(unsigned int cpu)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 static void apple_clpc_stall_sync_enable(struct apple_clpc *clpc, bool want)
 {
-	if (want == clpc->stall_enabled)
-		return;
-	on_each_cpu(apple_clpc_stall_enable_ipi, &want, 1);
-	clpc->stall_enabled = want;
+	unsigned int cpu;
+
 	if (!want) {
+		/* Hotplug may have started CPUs before the first sample. */
+		if (!clpc->stall_enabled && !READ_ONCE(clpc->stopped))
+			return;
+		scoped_guard(mutex, &apple_clpc_stall_lock)
+			for_each_possible_cpu(cpu)
+				apple_clpc_stall_cpu_stop(cpu);
+		clpc->stall_enabled = false;
+		clpc->stall_missing = false;
 		memset(clpc->stall_have_data, 0, sizeof(clpc->stall_have_data));
-		memset(clpc->stall_raw_d, 0, sizeof(clpc->stall_raw_d));
-		memset(clpc->stall_mem_ppm, 0, sizeof(clpc->stall_mem_ppm));
-		memset(clpc->stall_soc_ppm, 0, sizeof(clpc->stall_soc_ppm));
-		memset(clpc->stall_coh_ppm, 0, sizeof(clpc->stall_coh_ppm));
-		memset(clpc->stall_mem_i, 0, sizeof(clpc->stall_mem_i));
-		memset(clpc->stall_soc_i, 0, sizeof(clpc->stall_soc_i));
-		memset(clpc->stall_mem_eff, 0, sizeof(clpc->stall_mem_eff));
-		memset(clpc->stall_soc_eff, 0, sizeof(clpc->stall_soc_eff));
+		memset(clpc->stall, 0, sizeof(clpc->stall));
 		memset(clpc->stall_req, 0, sizeof(clpc->stall_req));
-		clpc->stall_last_ns = 0;
-	} else {
-		clpc->stall_last_ns = ktime_get_mono_fast_ns();
+		return;
 	}
+	/* The PMU driver may probe later than this one: keep trying. */
+	if (clpc->stall_enabled &&
+	    (!clpc->stall_missing || time_before(jiffies, clpc->stall_retry)))
+		return;
+	scoped_guard(mutex, &apple_clpc_stall_lock)
+		for_each_online_cpu(cpu)
+			if (apple_clpc_stall_cpu_start(cpu))
+				break;
+	clpc->stall_retry = jiffies + HZ;
+	if (!clpc->stall_enabled) {
+		clpc->stall_enabled = true;
+		clpc->stall_last_ns = 0;
+	}
+}
+
+static u32 apple_clpc_stall_filter(u32 old, u32 val, u32 dt_us)
+{
+	s64 diff = (s64)val - old;
+
+	return old + div_s64(diff * dt_us, APPLE_CLPC_STALL_FILTER_US + dt_us);
+}
+
+/* Where @val lies between @low and @high, in ppm. */
+static u32 apple_clpc_stall_ramp(u32 val, u32 low, u32 high)
+{
+	if (val <= low)
+		return 0;
+	if (val >= high)
+		return 1000000;
+	return div_u64((u64)(val - low) * 1000000, high - low);
+}
+
+static u32 apple_clpc_stall_ratio(u64 stall, u64 cycles)
+{
+	return min_t(u64, mul_u64_u64_div_u64(stall, 1000000, cycles), 1000000);
+}
+
+static int apple_clpc_stall_integrate(int effort, u32 input, u32 dt_us,
+				      const struct apple_clpc_stall_gain *gain)
+{
+	s64 err = (s64)input - gain->target_ppm;
+	u32 ki = err > 0 ? gain->ki_up_milli : gain->ki_down_milli;
+
+	/* ki is per 10 ms and in thousandths */
+	return clamp_t(s64, effort + div_s64(err * ki * dt_us, 10000 * 1000),
+		       0, 1000000);
+}
+
+/*
+ * One pass of the macOS memory and fabric stall controller for a cluster.
+ *
+ * The ratios are stall cycles per cycle the cores ran, so a brief wakeup that
+ * misses in every cache has a high one. What keeps it from raising the rails
+ * is the weight: the ratios count only as far as the cluster draws real power
+ * or spends a lot of energy on each instruction.
+ *
+ * macOS runs this for each thread group and lets the highest one decide. Linux
+ * has no thread groups: here a cluster's CPUs are one.
+ */
+static void apple_clpc_stall_step(struct apple_clpc_stall_state *s,
+				  const struct apple_clpc_stall_tune *tune,
+				  const struct apple_clpc_stall_pass *pass)
+{
+	const struct apple_clpc_stall_count *d = &pass->d;
+	u32 dt_us = clamp(pass->dt_us, 1U, 200000U);
+	u32 epi_ppm = 0;
+
+	if (d->cycles >= APPLE_CLPC_STALL_MIN_CYCLES) {
+		u32 epi_fj = 0;
+
+		if (d->insns)
+			epi_fj = min_t(u64, mul_u64_u64_div_u64(pass->energy_pj, 1000,
+								d->insns), S32_MAX);
+		s->idle_us = 0;
+		s->mem_ppm = apple_clpc_stall_filter(s->mem_ppm,
+				apple_clpc_stall_ratio(d->stall[2] + d->stall[0], d->cycles),
+				dt_us);
+		s->soc_ppm = apple_clpc_stall_filter(s->soc_ppm,
+				apple_clpc_stall_ratio(d->stall[1] + d->stall[0], d->cycles),
+				dt_us);
+		s->coh_ppm = apple_clpc_stall_filter(s->coh_ppm,
+				apple_clpc_stall_ratio(d->stall[3], d->cycles), dt_us);
+		s->epi_fj = apple_clpc_stall_filter(s->epi_fj, epi_fj, dt_us);
+		s->energy_ppm = apple_clpc_stall_ramp(pass->power_mw, tune->power_low_mw,
+						      tune->power_high_mw);
+	} else {
+		/* Nothing ran: old readings fade, then go. */
+		s->idle_us = min(s->idle_us + dt_us, APPLE_CLPC_STALL_GRACE_US);
+		if (s->idle_us >= APPLE_CLPC_STALL_GRACE_US) {
+			*s = (struct apple_clpc_stall_state) {
+				.idle_us = APPLE_CLPC_STALL_GRACE_US,
+			};
+			return;
+		}
+		s->mem_ppm = apple_clpc_stall_filter(s->mem_ppm, s->mem_ppm / 2, dt_us);
+		s->soc_ppm = apple_clpc_stall_filter(s->soc_ppm, s->soc_ppm / 2, dt_us);
+		s->coh_ppm = apple_clpc_stall_filter(s->coh_ppm, s->coh_ppm / 2, dt_us);
+		s->epi_fj = apple_clpc_stall_filter(s->epi_fj, s->epi_fj / 2, dt_us);
+		s->energy_ppm /= 2;
+	}
+
+	if (pass->busy >= APPLE_CLPC_RESIDENCY_PCT)
+		epi_ppm = apple_clpc_stall_ramp(s->epi_fj, tune->epi_low_fj,
+						tune->epi_high_fj);
+	s->weight_ppm = max(s->energy_ppm, epi_ppm);
+
+	s->mem_effort = apple_clpc_stall_integrate(s->mem_effort,
+			div_u64((u64)s->mem_ppm * s->weight_ppm, 1000000),
+			dt_us, &tune->mem);
+	s->soc_effort = apple_clpc_stall_integrate(s->soc_effort,
+			div_u64((u64)s->soc_ppm * s->weight_ppm, 1000000),
+			dt_us, &tune->soc);
+}
+
+/* The fabric may be at most @sep states below the memory, and no further up. */
+static unsigned int apple_clpc_fabric_state(unsigned int dcs, unsigned int soc,
+					    unsigned int sep, unsigned int max_soc)
+{
+	return min(max(soc, dcs > sep ? dcs - sep : 0), max_soc);
+}
+
+static bool apple_clpc_cluster_is_e(const struct apple_clpc *clpc, unsigned int i)
+{
+	u32 capacity = clpc->clusters[i].capacity_dmips;
+
+	return capacity ? capacity <= (clpc->hw->e_cluster_max_capacity ?: 800) : i == 0;
+}
+
+static u64 apple_clpc_cluster_ticks(const struct apple_clpc *clpc, bool is_e)
+{
+	unsigned int i;
+	u64 ticks = 0;
+
+	for (i = 0; i < clpc->nr_energy_regs; i++)
+		if (is_e == !(clpc->energy_flags[i] & APPLE_CLPC_ENERGY_FLAG_PCLUSTER))
+			ticks += apple_clpc_read_acc64(clpc->energy_regs[i]) +
+				 apple_clpc_read_acc64(clpc->energy_regs[i] + 8);
+	return ticks;
+}
+
+/*
+ * Sum what the CPUs of a cluster have counted. Returns false while one of
+ * those online has no working counters.
+ */
+static bool apple_clpc_stall_sum(const struct apple_clpc_cluster *cl,
+				 struct apple_clpc_stall_count *sum)
+{
+	unsigned int cpu, i, seq;
+	bool usable = true;
+
+	memset(sum, 0, sizeof(*sum));
+	/* Offline CPUs too: what they counted must not leave the sum. */
+	for_each_cpu(cpu, cl->cpus) {
+		struct apple_clpc_stall_pcpu *p = per_cpu_ptr(&apple_clpc_stall_cpu, cpu);
+		struct apple_clpc_stall_count c;
+
+		do {
+			seq = raw_read_seqcount_begin(&p->seq);
+			c = p->acc;
+		} while (read_seqcount_retry(&p->seq, seq));
+		for (i = 0; i < 5; i++)
+			sum->stall[i] += c.stall[i];
+		sum->cycles += c.cycles;
+		sum->insns += c.insns;
+		if (cpu_online(cpu) && (!READ_ONCE(p->on) || !READ_ONCE(p->valid)))
+			usable = false;
+	}
+	return usable;
 }
 
 static void apple_clpc_stall_sample_clusters(struct apple_clpc *clpc,
 					     unsigned int max_dcs,
 					     unsigned int max_soc)
 {
-	bool want = apple_clpc_wants_memstall(clpc);
-	u64 now_ns, dt_ms;
-	unsigned int i, cpu;
+	bool first, missing = false;
+	unsigned int i, k, cpu;
+	u64 now_ns;
+	u32 dt_us;
 
-	apple_clpc_stall_sync_enable(clpc, want);
+	apple_clpc_stall_sync_enable(clpc, apple_clpc_wants_memstall(clpc));
 	if (!clpc->stall_enabled)
 		return;
 
 	now_ns = ktime_get_mono_fast_ns();
-	dt_ms = clpc->stall_last_ns && now_ns > clpc->stall_last_ns ?
-		div_u64(now_ns - clpc->stall_last_ns, 1000000ULL) : APPLE_CLPC_SAMPLE_MS;
+	first = !clpc->stall_last_ns || now_ns <= clpc->stall_last_ns;
+	dt_us = first ? 0 : min_t(u64, div_u64(now_ns - clpc->stall_last_ns, 1000), U32_MAX);
 	clpc->stall_last_ns = now_ns;
-	dt_ms = clamp_t(u64, dt_ms, 1ULL, 200ULL);
 
 	for (i = 0; i < clpc->nr_clusters; i++) {
 		struct apple_clpc_cluster *cl = &clpc->clusters[i];
-		struct cpufreq_policy *pol = apple_clpc_cluster_policy_get(cl);
-		u32 cl_khz = 0;
-		u32 mem_ppm = 0, soc_ppm = 0, coh_ppm = 0;
-		bool have_data = false;
-		s64 err, kp, ki, di, out;
+		struct apple_clpc_stall_pass *pass = &clpc->stall_pass[i];
+		struct apple_clpc_stall_state *s = &clpc->stall[i];
+		bool is_e = apple_clpc_cluster_is_e(clpc, i);
+		struct apple_clpc_stall_count sum;
+		bool usable = apple_clpc_stall_sum(cl, &sum);
+		u64 ticks = apple_clpc_cluster_ticks(clpc, is_e);
+		u64 pj = (ticks - clpc->stall_ticks[i]) * clpc->energy_pj_per_tick;
 
-		if (pol) {
-			cl_khz = READ_ONCE(pol->cur);
-			cpufreq_cpu_put(pol);
-		}
-		/* No policy means no online CPU to sample in this cluster. */
-		if (!cl_khz) {
+		missing |= !usable;
+		for (k = 0; k < 5; k++)
+			pass->d.stall[k] = sum.stall[k] - clpc->stall_last[i].stall[k];
+		pass->d.cycles = sum.cycles - clpc->stall_last[i].cycles;
+		pass->d.insns = sum.insns - clpc->stall_last[i].insns;
+		pass->busy = cl->busy;
+		pass->dt_us = dt_us;
+		pass->power_mw = dt_us ? min_t(u64, div_u64(pj, dt_us) / 1000, S32_MAX) : 0;
+		/*
+		 * The counts are those the last pass asked for, which cover the
+		 * interval before it: match them with that interval's energy.
+		 */
+		pass->energy_pj = clpc->stall_prev_pj[i];
+		clpc->stall_prev_pj[i] = pj;
+		clpc->stall_ticks[i] = ticks;
+		clpc->stall_last[i] = sum;
+
+		/* Without the counters or the energy, the frequency decides. */
+		if (first || !usable || !clpc->nr_energy_regs || !clpc->energy_map_valid) {
 			clpc->stall_have_data[i] = false;
+			memset(s, 0, sizeof(*s));
+			clpc->stall_prev_pj[i] = 0;
 			clpc->stall_req[i][APPLE_CLPC_DCS] = 0;
 			clpc->stall_req[i][APPLE_CLPC_SOC] = 0;
-			continue;
+		} else {
+			clpc->stall_have_data[i] = true;
+			apple_clpc_stall_step(s, is_e ? &apple_clpc_stall_tune_e :
+							&apple_clpc_stall_tune_p, pass);
+			clpc->stall_req[i][APPLE_CLPC_DCS] =
+				apple_clpc_effort_to_state(s->mem_effort, max_dcs);
+			clpc->stall_req[i][APPLE_CLPC_SOC] =
+				apple_clpc_effort_to_state(s->soc_effort, max_soc);
 		}
 
-		for_each_cpu(cpu, cl->cpus) {
+		/* An idle CPU has nothing new, and one asleep has handed it over. */
+		if (cl->busy < APPLE_CLPC_RESIDENCY_PCT && usable)
+			continue;
+		for_each_cpu_and(cpu, cl->cpus, cpu_online_mask) {
 			struct apple_clpc_stall_pcpu *p = per_cpu_ptr(&apple_clpc_stall_cpu, cpu);
 
-			if (!cpu_online(cpu))
+			if (!READ_ONCE(p->on) || READ_ONCE(p->asleep) ||
+			    atomic_cmpxchg_acquire(&p->csd_busy, 0, 1))
 				continue;
-			WRITE_ONCE(p->freq_khz, cl_khz);
-			/* Only nudge busy clusters so idle NO_HZ cores never wake */
-			if (cl->busy >= 20U) {
-				if (cpu == raw_smp_processor_id()) {
-					apple_clpc_stall_sample_local(p);
-				} else if (atomic_cmpxchg_acquire(&p->csd_busy, 0, 1) == 0) {
-					INIT_CSD(&p->csd, apple_clpc_stall_sample_ipi, p);
-					if (smp_call_function_single_async(cpu, &p->csd))
-						atomic_set_release(&p->csd_busy, 0);
-				}
-			}
-			if (READ_ONCE(p->samples) > 0) {
-				have_data = true;
-				if (cl->busy >= 5U) {
-					unsigned int k;
-
-					if (READ_ONCE(p->mem_ppm) >= mem_ppm) {
-						for (k = 0; k < 5; k++)
-							clpc->stall_raw_d[i][k] = READ_ONCE(p->delta[k]);
-					}
-					mem_ppm = max(mem_ppm, READ_ONCE(p->mem_ppm));
-					soc_ppm = max(soc_ppm, READ_ONCE(p->soc_ppm));
-					coh_ppm = max(coh_ppm, READ_ONCE(p->coh_ppm));
-				}
-			}
+			INIT_CSD(&p->csd, apple_clpc_stall_sample_ipi, p);
+			if (smp_call_function_single_async(cpu, &p->csd))
+				atomic_set_release(&p->csd_busy, 0);
 		}
-
-		clpc->stall_have_data[i] = have_data;
-
-		/* Asymmetric EWMA (tau_up=12ms, tau_dn=48ms) */
-		clpc->stall_mem_ppm[i] = (u32)((s64)clpc->stall_mem_ppm[i] +
-			div_s64(((s64)mem_ppm - (s64)clpc->stall_mem_ppm[i]) * (s64)dt_ms,
-				(s64)((mem_ppm > clpc->stall_mem_ppm[i] ? 12U : 48U) + dt_ms)));
-		clpc->stall_soc_ppm[i] = (u32)((s64)clpc->stall_soc_ppm[i] +
-			div_s64(((s64)soc_ppm - (s64)clpc->stall_soc_ppm[i]) * (s64)dt_ms,
-				(s64)((soc_ppm > clpc->stall_soc_ppm[i] ? 12U : 48U) + dt_ms)));
-		clpc->stall_coh_ppm[i] = (u32)((s64)clpc->stall_coh_ppm[i] +
-			div_s64(((s64)coh_ppm - (s64)clpc->stall_coh_ppm[i]) * (s64)dt_ms,
-				(s64)((coh_ppm > clpc->stall_coh_ppm[i] ? 12U : 48U) + dt_ms)));
-
-		if (!have_data) {
-			clpc->stall_req[i][APPLE_CLPC_DCS] = 0;
-			clpc->stall_req[i][APPLE_CLPC_SOC] = 0;
-			continue;
-		}
-
-		/* mem-cpu-stall-ratio PI (target=8%, kp=3.0/1.5, ki=6.0/3.0 / s) */
-		err = (s64)clpc->stall_mem_ppm[i] - 80000LL;
-		kp = err > 0 ? 3000000LL : 1500000LL;
-		ki = err > 0 ? 6000000LL : 3000000LL;
-		di = div_s64(err * ki * (s64)dt_ms, 1000000000LL);
-		clpc->stall_mem_i[i] = clamp_t(s64, (s64)clpc->stall_mem_i[i] + di, 0LL, 1000000LL);
-		out = (s64)clpc->stall_mem_i[i] + div_s64(err * kp, 1000000LL);
-		clpc->stall_mem_eff[i] = clamp_t(s64, out, 0LL, 1000000LL);
-
-		/* soc-cpu-stall-ratio PI (target=2%, kp=10.0/5.0, ki=16.0/8.0 / s) */
-		err = (s64)clpc->stall_soc_ppm[i] - 20000LL;
-		kp = err > 0 ? 10000000LL : 5000000LL;
-		ki = err > 0 ? 16000000LL : 8000000LL;
-		di = div_s64(err * ki * (s64)dt_ms, 1000000000LL);
-		clpc->stall_soc_i[i] = clamp_t(s64, (s64)clpc->stall_soc_i[i] + di, 0LL, 1000000LL);
-		out = (s64)clpc->stall_soc_i[i] + div_s64(err * kp, 1000000LL);
-		clpc->stall_soc_eff[i] = clamp_t(s64, out, 0LL, 1000000LL);
-
-		clpc->stall_req[i][APPLE_CLPC_DCS] =
-			apple_clpc_effort_to_state(clpc->stall_mem_eff[i], max_dcs);
-		clpc->stall_req[i][APPLE_CLPC_SOC] =
-			apple_clpc_effort_to_state(clpc->stall_soc_eff[i], max_soc);
 	}
+	clpc->stall_missing = missing;
 }
 
 static void apple_clpc_sample(struct apple_clpc *clpc)
@@ -4700,6 +5004,7 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 		unsigned int max_dcs = apple_clpc_max_state(clpc, APPLE_CLPC_DCS);
 		unsigned int max_soc = apple_clpc_max_state(clpc, APPLE_CLPC_SOC);
 		unsigned int dcs_cap, soc_cap, want_pmc_cap;
+		unsigned int sep = clpc->fab_mem_sep_max;
 		bool hard_dcs;
 
 		for (i = 0; i < clpc->nr_clusters; i++) {
@@ -4713,6 +5018,11 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 		/* Phase 2A & 2B: sample CPM uncore counters and per-core stall counters */
 		apple_clpc_uncore_sample(clpc, max_dcs, max_soc);
 		apple_clpc_stall_sample_clusters(clpc, max_dcs, max_soc);
+
+		for (i = 0; i < clpc->nr_clusters; i++)
+			if (clpc->stall_enabled && clpc->stall_have_data[i] &&
+			    clpc->stall[i].mem_ppm >= APPLE_CLPC_FAB_MEM_SEP_STALL_PPM)
+				sep = 0;
 
 		for (i = 0; i < clpc->nr_clusters; i++) {
 			struct apple_clpc_cluster *cl = &clpc->clusters[i];
@@ -4732,6 +5042,13 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 						req[rail] = max(req[rail],
 								clpc->uncore_req[rail]);
 				}
+			}
+			if (use_stall)
+				req[APPLE_CLPC_SOC] =
+					apple_clpc_fabric_state(req[APPLE_CLPC_DCS],
+								req[APPLE_CLPC_SOC],
+								sep, max_soc);
+			for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
 				cpu_dem[i][rail] = req[rail];
 				demand[rail] = max(demand[rail], req[rail]);
 			}
@@ -4799,19 +5116,13 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 		 * immediately instead of waiting out APPLE_CLPC_HOLD_MS.
 		 */
 		if (READ_ONCE(enable_idle_gated_vote)) {
-			u32 e_cap = clpc->hw->e_cluster_max_capacity ?: 800;
-
 			for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
 				unsigned int e_dem = 0, p_dem = 0;
 
 				for (i = 0; i < clpc->nr_clusters; i++) {
-					bool is_e = clpc->clusters[i].capacity_dmips ?
-						    (clpc->clusters[i].capacity_dmips <= e_cap) :
-						    (i == 0);
-
 					if (clpc->clusters[i].busy < 5U)
 						continue;
-					if (is_e)
+					if (apple_clpc_cluster_is_e(clpc, i))
 						e_dem = max(e_dem, cpu_dem[i][rail]);
 					else
 						p_dem = max(p_dem, cpu_dem[i][rail]);
@@ -4836,17 +5147,13 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 
 		/*
 		 * Phase 1: Closed-loop MemoryLimiter, FabricLimiter, and
-		 * updateInternalLimit ceilings from apple-pmp-thermal, plus
-		 * per-SoC/DT fabric-mem-separation-max.
+		 * updateInternalLimit ceilings from apple-pmp-thermal.
 		 */
 		dcs_cap = min(READ_ONCE(clpc->dcs_cap_state), max_dcs);
 		soc_cap = min(READ_ONCE(clpc->soc_cap_state), max_soc);
 		hard_dcs = READ_ONCE(clpc->hard_dcs_ceiling);
 		state[APPLE_CLPC_DCS] = min(state[APPLE_CLPC_DCS], dcs_cap);
-		state[APPLE_CLPC_SOC] = min(state[APPLE_CLPC_SOC],
-					    min(soc_cap,
-						state[APPLE_CLPC_DCS] +
-						clpc->fab_mem_sep_max));
+		state[APPLE_CLPC_SOC] = min(state[APPLE_CLPC_SOC], soc_cap);
 		clpc->vote[APPLE_CLPC_DCS].state = state[APPLE_CLPC_DCS];
 		clpc->vote[APPLE_CLPC_SOC].state = state[APPLE_CLPC_SOC];
 
@@ -5160,20 +5467,23 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 			   clpc->nr_clusters > 0 ? READ_ONCE(clpc->clusters[0].coh_khz) : 0,
 			   clpc->nr_clusters > 1 ? READ_ONCE(clpc->clusters[1].coh_khz) : 0,
 			   apple_clpc_ane_duty_permille(clpc->ane));
-		seq_printf(s, "mem_stall: en=%u cl0=(have=%u mem=%u soc=%u coh=%u eff=%d/%d -> %u/%u d=%llu,%llu,%llu,%llu,%llu) cl1=(have=%u mem=%u soc=%u coh=%u eff=%d/%d -> %u/%u d=%llu,%llu,%llu,%llu,%llu)\n",
-			   clpc->stall_enabled,
-			   clpc->stall_have_data[0],
-			   clpc->stall_mem_ppm[0], clpc->stall_soc_ppm[0], clpc->stall_coh_ppm[0],
-			   clpc->stall_mem_eff[0], clpc->stall_soc_eff[0],
-			   clpc->stall_req[0][APPLE_CLPC_DCS], clpc->stall_req[0][APPLE_CLPC_SOC],
-			   clpc->stall_raw_d[0][0], clpc->stall_raw_d[0][1], clpc->stall_raw_d[0][2],
-			   clpc->stall_raw_d[0][3], clpc->stall_raw_d[0][4],
-			   clpc->stall_have_data[1],
-			   clpc->stall_mem_ppm[1], clpc->stall_soc_ppm[1], clpc->stall_coh_ppm[1],
-			   clpc->stall_mem_eff[1], clpc->stall_soc_eff[1],
-			   clpc->stall_req[1][APPLE_CLPC_DCS], clpc->stall_req[1][APPLE_CLPC_SOC],
-			   clpc->stall_raw_d[1][0], clpc->stall_raw_d[1][1], clpc->stall_raw_d[1][2],
-			   clpc->stall_raw_d[1][3], clpc->stall_raw_d[1][4]);
+		seq_printf(s, "mem_stall: en=%u", clpc->stall_enabled);
+		for (i = 0; i < clpc->nr_clusters; i++) {
+			const struct apple_clpc_stall_state *st = &clpc->stall[i];
+			const struct apple_clpc_stall_pass *pass = &clpc->stall_pass[i];
+
+			seq_printf(s, " cl%u=(have=%u mem=%u soc=%u coh=%u mw=%u epi_fj=%u weight=%u eff=%d/%d -> %u/%u d=%llu,%llu,%llu,%llu,%llu cyc=%llu ins=%llu)",
+				   i, clpc->stall_have_data[i],
+				   st->mem_ppm, st->soc_ppm, st->coh_ppm,
+				   pass->power_mw, st->epi_fj, st->weight_ppm,
+				   st->mem_effort, st->soc_effort,
+				   clpc->stall_req[i][APPLE_CLPC_DCS],
+				   clpc->stall_req[i][APPLE_CLPC_SOC],
+				   pass->d.stall[0], pass->d.stall[1], pass->d.stall[2],
+				   pass->d.stall[3], pass->d.stall[4],
+				   pass->d.cycles, pass->d.insns);
+		}
+		seq_puts(s, "\n");
 	}
 
 	return 0;
@@ -5293,8 +5603,7 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 	}
 	if (clpc->uncore_enabled)
 		apple_clpc_uncore_set(clpc, false);
-	if (clpc->stall_enabled)
-		apple_clpc_stall_sync_enable(clpc, false);
+	apple_clpc_stall_sync_enable(clpc, false);
 	apple_clpc_cpg_keepalive_set(clpc, false, true);
 	clpc->cpg_keepalive_synced = false;
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
@@ -6221,7 +6530,8 @@ static int apple_clpc_init_pmc_inputs(struct apple_clpc *clpc, unsigned int *ane
 /* Per-CPU idle timers, or a ceiling that a cluster coming back online has to get. */
 static bool apple_clpc_wants_cpuhp(const struct apple_clpc *clpc)
 {
-	return clpc->idle_timers || clpc->low_power_khz || clpc->smc_np;
+	return clpc->idle_timers || clpc->low_power_khz || clpc->smc_np ||
+	       apple_clpc_wants_memstall(clpc);
 }
 
 static int apple_clpc_init_sampler(struct apple_clpc *clpc)

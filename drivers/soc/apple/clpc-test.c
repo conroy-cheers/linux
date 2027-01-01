@@ -1167,7 +1167,124 @@ static void apple_clpc_uncore_cluster_test(struct kunit *test)
 		free_cpumask_var(clpc->clusters[i].cpus);
 }
 
+/* A pass of @ms with the cores running @mcyc million cycles at @mw. */
+static struct apple_clpc_stall_pass
+apple_clpc_stall_test_pass(unsigned int ms, u64 mcyc, unsigned int mem_pct,
+			   unsigned int mw, unsigned int epi_pj)
+{
+	struct apple_clpc_stall_pass pass = {
+		.dt_us = ms * 1000,
+		.busy = mcyc ? 50 : 0,
+		.power_mw = mw,
+	};
+
+	pass.d.cycles = mcyc * 1000000;
+	pass.d.insns = pass.d.cycles;
+	pass.d.stall[1] = pass.d.cycles / 100 * mem_pct;
+	pass.d.stall[2] = pass.d.cycles / 100 * mem_pct;
+	pass.energy_pj = pass.d.insns * epi_pj;
+	return pass;
+}
+
+static void apple_clpc_stall_weight_test(struct kunit *test)
+{
+	struct apple_clpc_stall_state s = {};
+	struct apple_clpc_stall_pass pass;
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_stall_ramp(500, 500, 875), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_stall_ramp(875, 500, 875), 1000000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_stall_ramp(1100, 1000, 1200), 500000u);
+
+	/* Near idle: brief work, 90% stalled, at little power. No votes, ever. */
+	pass = apple_clpc_stall_test_pass(4, 1, 90, 300, 350);
+	for (i = 0; i < 500; i++)
+		apple_clpc_stall_step(&s, &apple_clpc_stall_tune_p, &pass);
+	KUNIT_EXPECT_GT(test, s.mem_ppm, 850000u);
+	KUNIT_EXPECT_EQ(test, s.weight_ppm, 0u);
+	KUNIT_EXPECT_EQ(test, s.mem_effort, 0);
+	KUNIT_EXPECT_EQ(test, s.soc_effort, 0);
+
+	/* The same share of stalls at real power: full votes within 20 ms. */
+	pass = apple_clpc_stall_test_pass(4, 16, 90, 4000, 350);
+	for (i = 0; i < 5; i++)
+		apple_clpc_stall_step(&s, &apple_clpc_stall_tune_p, &pass);
+	KUNIT_EXPECT_EQ(test, s.mem_effort, 1000000);
+	KUNIT_EXPECT_EQ(test, s.soc_effort, 1000000);
+
+	/* Costly instructions count without much power, if the cluster runs. */
+	memset(&s, 0, sizeof(s));
+	pass = apple_clpc_stall_test_pass(4, 4, 90, 1000, 2000);
+	for (i = 0; i < 20; i++)
+		apple_clpc_stall_step(&s, &apple_clpc_stall_tune_p, &pass);
+	KUNIT_EXPECT_EQ(test, s.weight_ppm, 1000000u);
+	KUNIT_EXPECT_EQ(test, s.mem_effort, 1000000);
+	pass.busy = APPLE_CLPC_RESIDENCY_PCT - 1;
+	apple_clpc_stall_step(&s, &apple_clpc_stall_tune_p, &pass);
+	KUNIT_EXPECT_EQ(test, s.weight_ppm, 0u);
+
+	/* The E cluster needs 30% stalled before its votes rise. */
+	memset(&s, 0, sizeof(s));
+	pass = apple_clpc_stall_test_pass(4, 16, 25, 2000, 100);
+	for (i = 0; i < 100; i++)
+		apple_clpc_stall_step(&s, &apple_clpc_stall_tune_e, &pass);
+	KUNIT_EXPECT_EQ(test, s.mem_effort, 0);
+	pass = apple_clpc_stall_test_pass(4, 16, 60, 2000, 100);
+	for (i = 0; i < 100; i++)
+		apple_clpc_stall_step(&s, &apple_clpc_stall_tune_e, &pass);
+	KUNIT_EXPECT_EQ(test, s.mem_effort, 1000000);
+}
+
+static void apple_clpc_stall_idle_test(struct kunit *test)
+{
+	struct apple_clpc_stall_pass busy = apple_clpc_stall_test_pass(4, 16, 90, 4000, 2000);
+	struct apple_clpc_stall_pass idle = apple_clpc_stall_test_pass(4, 0, 0, 0, 0);
+	struct apple_clpc_stall_state e = {}, p = {};
+	unsigned int i;
+	u32 mem;
+
+	for (i = 0; i < 50; i++) {
+		apple_clpc_stall_step(&e, &apple_clpc_stall_tune_e, &busy);
+		apple_clpc_stall_step(&p, &apple_clpc_stall_tune_p, &busy);
+	}
+	KUNIT_ASSERT_EQ(test, e.mem_effort, 1000000);
+	KUNIT_ASSERT_EQ(test, p.mem_effort, 1000000);
+
+	/* Nothing ran: readings fade, and no old one is used again. */
+	mem = e.mem_ppm;
+	apple_clpc_stall_step(&e, &apple_clpc_stall_tune_e, &idle);
+	KUNIT_EXPECT_LT(test, e.mem_ppm, mem);
+	KUNIT_EXPECT_EQ(test, e.energy_ppm, 500000u);
+	/* The E cluster lets go in a few samples, the grace period ends all. */
+	for (i = 0; i < 4; i++)
+		apple_clpc_stall_step(&e, &apple_clpc_stall_tune_e, &idle);
+	KUNIT_EXPECT_EQ(test, e.mem_effort, 0);
+	for (i = 0; i < APPLE_CLPC_STALL_GRACE_US / 4000 + 1; i++)
+		apple_clpc_stall_step(&p, &apple_clpc_stall_tune_p, &idle);
+	KUNIT_EXPECT_EQ(test, p.mem_ppm, 0u);
+	KUNIT_EXPECT_EQ(test, p.mem_effort, 0);
+	KUNIT_EXPECT_EQ(test, p.soc_effort, 0);
+
+	/* A long gap between samples is one step, not an overflow. */
+	busy.dt_us = U32_MAX;
+	apple_clpc_stall_step(&p, &apple_clpc_stall_tune_p, &busy);
+	KUNIT_EXPECT_EQ(test, p.mem_effort, 1000000);
+	KUNIT_EXPECT_LE(test, p.mem_ppm, 1000000u);
+}
+
+static void apple_clpc_fabric_state_test(struct kunit *test)
+{
+	/* The memory pulls the fabric up, never the other way round. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_fabric_state(5, 0, 3, 3), 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_fabric_state(5, 0, 0, 3), 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_fabric_state(2, 0, 3, 3), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_fabric_state(0, 3, 3, 3), 3u);
+}
+
 static struct kunit_case apple_clpc_cases[] = {
+	KUNIT_CASE(apple_clpc_stall_weight_test),
+	KUNIT_CASE(apple_clpc_stall_idle_test),
+	KUNIT_CASE(apple_clpc_fabric_state_test),
 	KUNIT_CASE(apple_clpc_uncore_cluster_test),
 	KUNIT_CASE(apple_clpc_cpu_busy_floor_test),
 	KUNIT_CASE(apple_clpc_cpg_keepalive_transitions_test),
