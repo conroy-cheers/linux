@@ -803,6 +803,13 @@ struct apple_clpc {
 	u64 cpg_keepalive_transitions;
 };
 
+/* The thermal driver's part of each sample. The lock is held across the call. */
+static DEFINE_MUTEX(apple_clpc_power_lock);
+static struct {
+	const struct device_node *np;
+	void (*sample)(void);
+} apple_clpc_power_sampler;
+
 /* Protect publication/removal of CLPC providers, never a submission path. */
 static DEFINE_MUTEX(apple_clpc_clients_lock);
 static LIST_HEAD(apple_clpc_providers);
@@ -3119,6 +3126,23 @@ static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
  * pointer survives a call, so either side may unbind at any time. All of these
  * may sleep and return -ENODEV while @np has no bound CLPC.
  */
+/**
+ * apple_clpc_set_power_sampler() - Run the power limiters from the CLPC sampler
+ * @np: the CLPC's node
+ * @sample: called after each sample, or NULL to stop
+ *
+ * As in macOS, the limiters have no timer of their own, so they do not wake an
+ * idle system. @sample may sleep and may use the other calls that take @np. It
+ * does not run any more once a call with NULL returns. There is one sampler.
+ */
+void apple_clpc_set_power_sampler(const struct device_node *np, void (*sample)(void))
+{
+	guard(mutex)(&apple_clpc_power_lock);
+	apple_clpc_power_sampler.np = np;
+	apple_clpc_power_sampler.sample = sample;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_set_power_sampler);
+
 int apple_clpc_set_thermal_limits(const struct device_node *np,
 				  const struct apple_clpc_thermal_limits *limits)
 {
@@ -5295,6 +5319,12 @@ static void apple_clpc_run(struct apple_clpc *clpc)
 	if (!READ_ONCE(clpc->stopped))
 		apple_clpc_sample(clpc);
 	mutex_unlock(&clpc->sample_lock);
+
+	/* After the lock: the limits it sets may queue the next sample. */
+	guard(mutex)(&apple_clpc_power_lock);
+	if (apple_clpc_power_sampler.sample && !READ_ONCE(clpc->stopped) &&
+	    apple_clpc_power_sampler.np == clpc->dev->of_node)
+		apple_clpc_power_sampler.sample();
 }
 
 static void apple_clpc_work(struct work_struct *work)
@@ -5575,8 +5605,9 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 				   pass->d.stall[3], pass->d.stall[4],
 				   pass->d.cycles, pass->d.insns);
 		}
-		seq_printf(s, "\nsampling: %s elevated=%u\n",
-			   clpc->timed ? "timed" : "idle", clpc->elevated);
+		seq_printf(s, "\nsampling: %s elevated=%u power sampler=%u\n",
+			   clpc->timed ? "timed" : "idle", clpc->elevated,
+			   !!READ_ONCE(apple_clpc_power_sampler.sample));
 	}
 
 	return 0;

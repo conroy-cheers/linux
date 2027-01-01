@@ -73,9 +73,10 @@
  * - sampling-interval-ms = 4 ms  (16 ms cpu-lowpeak-limiter + per-P-core energy)
  * - thermal-interval-ms  = 12 ms (PackageLimiter + DynamicSplit + cpu-avg + GPU)
  */
-#define APPLE_PMP_FAST_SAMPLE_MS	4
+/* macOS's thermal-interval-ms of 12, less the jitter of its 4 ms samples */
 #define APPLE_PMP_FAST_PKG_NS		11000000ULL
-#define APPLE_PMP_FAST_POWER_IDLE_MS	100
+/* Older energy readings are from before an idle spell */
+#define APPLE_PMP_FAST_FRESH_NS		500000000ULL
 
 static bool enable_hw_energy = true;
 module_param(enable_hw_energy, bool, 0644);
@@ -132,15 +133,11 @@ static struct {
 	struct delayed_work setup_work;
 	struct delayed_work power_work;
 	struct work_struct board_work; /* see apple_pmp_board_work() */
-	struct hrtimer fast_power_timer;
-	struct work_struct fast_power_work;
-	bool fast_power_armed;
 	bool hw_energy_active;
 	bool hw_snap_valid;
-	bool hw_pkg_snap_valid;
+	u64 hw_energy_ns;
 	bool gpu_fast_seen;
 	struct apple_clpc_cpu_energy_snap hw_snap;
-	struct apple_clpc_cpu_energy_snap hw_pkg_snap;
 	unsigned int hw_mw[3];
 	unsigned int hw_pcore_mw[APPLE_PMP_MAX_PCORES];
 	unsigned int gpu_cal_q10;
@@ -227,6 +224,14 @@ static struct {
 	.batt_btrs_pct = 100,
 };
 
+/* The sampler, and with it the energy reading, rests while the CPUs are idle. */
+static bool apple_pmp_hw_energy_fresh(u64 now)
+{
+	return pmp_thermal.hw_energy_active &&
+	       (now <= pmp_thermal.hw_energy_ns ||
+		now - pmp_thermal.hw_energy_ns <= APPLE_PMP_FAST_FRESH_NS);
+}
+
 /* Read-only cadence diagnostics: reading temperatures must not advance these. */
 module_param_named(sample_count, pmp_thermal.sample_count, ullong, 0444);
 module_param_named(governor_count, pmp_thermal.governor_count, ullong, 0444);
@@ -236,11 +241,13 @@ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
 {
 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
 	unsigned int p_mw, e_mw, g_mw;
+	const unsigned int *cur;
 
 	guard(mutex)(&pmp_thermal.lock);
-	p_mw = pmp_thermal.hw_energy_active ? pmp_thermal.hw_mw[0] : pmp_thermal.rail_mw[0];
-	e_mw = pmp_thermal.hw_energy_active ? pmp_thermal.hw_mw[1] : pmp_thermal.rail_mw[1];
-	g_mw = pmp_thermal.hw_energy_active ? pmp_thermal.hw_mw[2] : pmp_thermal.rail_mw[2];
+	cur = apple_pmp_hw_energy_fresh(ktime_get_ns()) ? pmp_thermal.hw_mw : pmp_thermal.rail_mw;
+	p_mw = cur[0];
+	e_mw = cur[1];
+	g_mw = cur[2];
 	return scnprintf(buffer, PAGE_SIZE,
 		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d pkg_rail_mw=%d soc_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d smc_l3=%d skin_mc=%d skin_low_mc=%d skin_high_mc=%d smc_budget_mw=%u smc_p012=%u,%u,%u ptd_budget_mw=%u util_mw=%u bg_mw=%u tpl=%d clpc_pi=%d pkg_eff=%d cpu_eff=%d gpu_eff=%d cpu_lim_mw=%d gpu_lim_mw=%d cpu_frac=%d rec_p=%u dram_th=%d hw_energy=%d fast_ms=%u smc_p_mw=%u smc_e_mw=%u smc_g_mw=%u gpu_cal=%u fast_n=%llu pcore_mw=%u,%u,%u,%u high_e=%d on_ac=%d batt_mv=%u cell_min_mv=%u batt_voc=%u batt_mw=%u batt_r=%u batt_r0=%u batt_lim_mw=%u batt_droop_mw=%u btm_wc_v=%u btm_wc_i=%d btm_vdd=%u btm_rate=%u btm_pi_eff=%u btm_pi_int=%d ane_act=%d ane_util=%u dpe_ane_mw=%u ane_duty=%u pmu_eff=%u dpe_dram_mw=%u dpe_fab_mw=%u dpe_disp_mw=%u dpe_media_mw=%u mem_spl=%d mem_lim=%d fab_lim=%d dcs_cap=%u soc_cap=%u lpm=%d btrs=%u pbat_mw=%u phpb_mw=%u phpm_mw=%u phps_mw=%u batt_age_ms=%lld\n",
 		p->last_ns, p_mw, e_mw, g_mw, p->total_mw, p->pkg_rail_mw, p->soc_other_mw,
@@ -618,21 +625,20 @@ out:
 static void apple_pmp_fill_sched_telem_locked(struct apple_pmp_sched_telem *out,
 					      bool low_power)
 {
+	const unsigned int *cur;
 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
 	unsigned int i, n = min_t(unsigned int, pmp_thermal.nr_pcores,
 				  APPLE_PMP_SCHED_TELEM_PCORES);
 
 	BUILD_BUG_ON(APPLE_PMP_SCHED_TELEM_PCORES > APPLE_PMP_MAX_PCORES);
 
+	cur = apple_pmp_hw_energy_fresh(ktime_get_ns()) ? pmp_thermal.hw_mw : pmp_thermal.rail_mw;
 	memset(out, 0, sizeof(*out));
 	out->nr_pcores = n;
 	out->nr_clusters = pmp_thermal.nr_clusters;
-	out->p_mw = pmp_thermal.hw_energy_active ?
-		    pmp_thermal.hw_mw[0] : pmp_thermal.rail_mw[0];
-	out->e_mw = pmp_thermal.hw_energy_active ?
-		    pmp_thermal.hw_mw[1] : pmp_thermal.rail_mw[1];
-	out->gpu_mw = pmp_thermal.hw_energy_active ?
-		      pmp_thermal.hw_mw[2] : pmp_thermal.rail_mw[2];
+	out->p_mw = cur[0];
+	out->e_mw = cur[1];
+	out->gpu_mw = cur[2];
 	out->pkg_mw = p->ptd_budget_mw ?: (u32)max(p->allowed_mw, 0);
 	out->util_mw = pmp_thermal.smc_util_mw;
 	out->bg_mw = pmp_thermal.smc_bg_mw;
@@ -939,7 +945,7 @@ static void apple_pmp_power_work(struct work_struct *work)
 				    min_t(u64, div_u64(now - pmp_thermal.clpc_last_ns, 1000000ULL),
 					  5000ULL) : 500ULL;
 			u32 pkg_mw = max(p->pkg_rail_mw > 0 ? p->pkg_rail_mw : p->total_mw, 0);
-			u32 cpu_mw = pmp_thermal.hw_energy_active ?
+			u32 cpu_mw = apple_pmp_hw_energy_fresh(now) ?
 				     (pmp_thermal.hw_mw[0] + pmp_thermal.hw_mw[1]) :
 				     (mw[0] + mw[1]);
 			struct apple_pmp_clpc_telemetry clpc_tel;
@@ -972,7 +978,7 @@ static void apple_pmp_power_work(struct work_struct *work)
 				pmp_thermal.clpc_pkg_100ms_mw = pkg_mw;
 				pmp_thermal.clpc_cpu_1s_mw = cpu_mw;
 				pmp_thermal.clpc_cpu_100ms_mw = cpu_mw;
-			} else if (p->clpc_pi_active && pmp_thermal.hw_energy_active) {
+			} else if (p->clpc_pi_active && apple_pmp_hw_energy_fresh(now)) {
 				/* Use the 12 ms hardware-filtered PackageLimiter averages directly */
 				pmp_thermal.clpc_pkg_1s_mw = max(p->pkg_avg_mw, 0);
 				pmp_thermal.clpc_pkg_100ms_mw = max(p->pkg_lp_mw, 0);
@@ -1018,8 +1024,12 @@ static void apple_pmp_power_work(struct work_struct *work)
 					   pmp_thermal.dpe_ane_mw ?:
 					   (pmp_thermal.ane_util_permille * 3U),
 					   dram_th);
-		/* Keep SMC anchor at 500 ms when 12 ms hardware energy loop is running */
-		if (!pmp_thermal.hw_energy_active && p->clpc_pi_active && !p->fault &&
+		/*
+		 * Keep SMC anchor at 500 ms when 12 ms hardware energy loop is
+		 * running. It is not under GPU load with the CPUs idle: step the
+		 * limiters from here then.
+		 */
+		if (!apple_pmp_hw_energy_fresh(now) && p->clpc_pi_active && !p->fault &&
 		    (p->pkg_rail_mw >= 1500 || p->total_mw >= 1500 ||
 		     p->allowed_mw < 60000 || p->pkg_effort < APPLE_PMP_EFFORT_ONE))
 			next_poll_ms = APPLE_PMP_POWER_ACTIVE_POLL_MS;
@@ -1082,53 +1092,19 @@ static unsigned int apple_pmp_acc_delta_fj_mw(u64 prev, u64 cur, u64 dt_ns, u32 
 	return mw > 20000 ? 20000 : (unsigned int)mw;
 }
 
-static enum hrtimer_restart apple_pmp_fast_power_timer(struct hrtimer *timer)
-{
-	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
-	if (!pmp_thermal.fast_power_armed || !pmp_thermal.poll_wq)
-		return HRTIMER_NORESTART;
-	queue_work(pmp_thermal.poll_wq, &pmp_thermal.fast_power_work);
-	return HRTIMER_NORESTART;
-}
-
-static void apple_pmp_fast_power_rearm(unsigned int delay_ms)
-{
-	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
-	if (!pmp_thermal.fast_power_armed)
-		return;
-	hrtimer_start(&pmp_thermal.fast_power_timer, ms_to_ktime(delay_ms),
-		      HRTIMER_MODE_REL);
-}
-
-static void apple_pmp_fast_power_start(void)
-{
-	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
-	pmp_thermal.fast_power_armed = true;
-	hrtimer_start(&pmp_thermal.fast_power_timer,
-		      ms_to_ktime(APPLE_PMP_FAST_POWER_IDLE_MS),
-		      HRTIMER_MODE_REL);
-}
-
-static void apple_pmp_fast_power_stop(void)
-{
-	scoped_guard(spinlock_irqsave, &pmp_thermal.poll_lock)
-		pmp_thermal.fast_power_armed = false;
-	hrtimer_cancel(&pmp_thermal.fast_power_timer);
-	cancel_work_sync(&pmp_thermal.fast_power_work);
-}
-
 /*
- * 4 ms / 12 ms dual-cadence hardware-energy fast loop (J713 ADT
- * sampling-interval-ms = 4, thermal-interval-ms = 12):
- * - Every 4 ms: reads the 12 MMIO 64-bit ACC CPU energy accumulators (< 2 us,
- *   zero SMC IPC), steps cpu-lowpeak-limiter (16 ms LPF) + per-P-core mW + high_e,
- *   and updates CPU kHz QoS immediately if effort changed.
- * - Every 12 ms (3rd tick): integrates exact 12 ms CPU energy + live 5 ms G16 GPU
- *   power + ANE status + live AON-PTD battery voltage/power (zero SMC IPC),
- *   steps battery droop + PackageLimiter + DynamicSplit, and updates CPU QoS,
- *   GPU caps, and ANE thermal backoff immediately.
+ * 12 ms hardware-energy step (J713 ADT thermal-interval-ms = 12), called after
+ * each CLPC sample as macOS's samplePowerAndThermals is: it has no timer, so
+ * the limiters rest with the sampler while the CPUs are idle. The die
+ * temperature guard keeps its own timer and does not depend on this.
+ *
+ * Integrates the 12 MMIO 64-bit ACC CPU energy accumulators (< 2 us, zero SMC
+ * IPC) + live 5 ms G16 GPU power + ANE status + live AON-PTD battery
+ * voltage/power, steps cpu-lowpeak-limiter + battery droop + PackageLimiter +
+ * DynamicSplit, and updates CPU QoS, GPU caps, and ANE thermal backoff
+ * immediately.
  */
-static void apple_pmp_fast_power_work(struct work_struct *work)
+static void apple_pmp_fast_power_sample(void)
 {
 	struct apple_clpc_cpu_energy_snap snap;
 	struct apple_clpc_soc_dpe_snap dpe_snap;
@@ -1136,7 +1112,7 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 	struct apple_pmp_smc_budget ppm_b = {};
 	struct apple_aon_ptd_btm btm = {};
 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
-	unsigned int raw_gpu_mw, next_ms = APPLE_PMP_FAST_POWER_IDLE_MS;
+	unsigned int raw_gpu_mw;
 	const struct apple_pmp_links *links = &pmp_thermal.links;
 	struct apple_clpc_thermal_limits limits;
 	unsigned int batt_mv = 0, batt_mw = 0, ane_util = 0;
@@ -1149,16 +1125,20 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 	bool low_power = false, ppm_b_ok = false, pmu_changed = false;
 	int ret;
 
+	scoped_guard(mutex, &pmp_thermal.lock)
+		if (pmp_thermal.hw_snap_valid &&
+		    ktime_get_mono_fast_ns() - pmp_thermal.hw_snap.timestamp_ns <
+		    APPLE_PMP_FAST_PKG_NS)
+			return;
+
 	ret = READ_ONCE(enable_hw_energy) ?
 	      apple_clpc_sample_cpu_energy(links->clpc, &snap) : -ENODEV;
 	if (ret) {
 		scoped_guard(mutex, &pmp_thermal.lock) {
 			pmp_thermal.hw_energy_active = false;
 			pmp_thermal.hw_snap_valid = false;
-			pmp_thermal.hw_pkg_snap_valid = false;
 			pmp_thermal.fast_interval_ms = 0;
 		}
-		apple_pmp_fast_power_rearm(1000);
 		return;
 	}
 	raw_gpu_mw = apple_clpc_get_gpu_power_mw(links->clpc);
@@ -1195,12 +1175,9 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 	    snap.p_ticks < pmp_thermal.hw_snap.p_ticks ||
 	    snap.e_ticks < pmp_thermal.hw_snap.e_ticks) {
 		pmp_thermal.hw_snap = snap;
-		pmp_thermal.hw_pkg_snap = snap;
 		pmp_thermal.hw_snap_valid = true;
-		pmp_thermal.hw_pkg_snap_valid = true;
-		pmp_thermal.fast_interval_ms = APPLE_PMP_FAST_POWER_IDLE_MS;
+		pmp_thermal.fast_interval_ms = 0;
 		mutex_unlock(&pmp_thermal.lock);
-		apple_pmp_fast_power_rearm(APPLE_PMP_FAST_POWER_IDLE_MS);
 		return;
 	}
 
@@ -1242,9 +1219,11 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 		pmp_thermal.ane_active = ane_act;
 		pmp_thermal.ane_util_permille = ane_util;
 		pmp_thermal.hw_energy_active = true;
+		pmp_thermal.hw_energy_ns = now;
+		pmp_thermal.fast_interval_ms = min_t(u64, div_u64(dt_ns, NSEC_PER_MSEC), UINT_MAX);
 		pmp_thermal.fast_power_count++;
 
-		/* 4 ms tick: cpu-lowpeak-limiter (16 ms LPF) + high_e + PMU-TO-CLPC OCP + Abbey PI droop */
+		/* cpu-lowpeak-limiter (16 ms LPF) + high_e + PMU-TO-CLPC OCP + Abbey PI droop */
 		{
 			u32 new_pi_eff = (batt_ptd_ok && btm.pi_valid) ? btm.pi_eff_ppm : 0U;
 			int new_pi_int = (batt_ptd_ok && btm.pi_valid) ? btm.pi_int_ppm : 0;
@@ -1257,28 +1236,11 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 		}
 		lp_changed = apple_pmp_power_cpu_lp_step(p, now, p_mw, e_mw);
 
-		/* 12 ms tick: PackageLimiter + DynamicSplit + battery droop + ANE */
-		if (!pmp_thermal.hw_pkg_snap_valid ||
-		    snap.timestamp_ns < pmp_thermal.hw_pkg_snap.timestamp_ns ||
-		    snap.p_ticks < pmp_thermal.hw_pkg_snap.p_ticks ||
-		    snap.e_ticks < pmp_thermal.hw_pkg_snap.e_ticks) {
-			pmp_thermal.hw_pkg_snap = snap;
-			pmp_thermal.hw_pkg_snap_valid = true;
-		} else if (snap.timestamp_ns - pmp_thermal.hw_pkg_snap.timestamp_ns >=
-			   APPLE_PMP_FAST_PKG_NS) {
-			u64 pkg_dt = snap.timestamp_ns - pmp_thermal.hw_pkg_snap.timestamp_ns;
-			unsigned int pkg_hw[3];
+		/* PackageLimiter + DynamicSplit + battery droop + ANE */
+		{
+			unsigned int pkg_hw[3] = { p_mw, e_mw, g_mw };
 			unsigned int ane_est_mw = ane_util * 3U;
 			int saved_soc = p->soc_other_mw;
-
-			pkg_hw[0] = apple_pmp_acc_delta_mw(pmp_thermal.hw_pkg_snap.p_ticks,
-							   snap.p_ticks, pkg_dt,
-							   snap.pj_per_tick);
-			pkg_hw[1] = apple_pmp_acc_delta_mw(pmp_thermal.hw_pkg_snap.e_ticks,
-							   snap.e_ticks, pkg_dt,
-							   snap.pj_per_tick);
-			pkg_hw[2] = g_mw;
-			pmp_thermal.hw_pkg_snap = snap;
 
 			/*
 			 * Consume latest IRQ-delivered SMC-TO-PPM budgets at 12 ms
@@ -1472,12 +1434,12 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 					apple_pmp_gpu_publish(pmp_thermal.sensors,
 							      pmp_thermal.gpu_epoch,
 							      p->level[2], p->last_ns);
-				apple_pmp_mem_fabric_step(p, pkg_dt / 1000000ULL,
+				apple_pmp_mem_fabric_step(p, dt_ns / 1000000ULL,
 							  pkg_hw[0] + pkg_hw[1] + pkg_hw[2],
 							  pmp_thermal.dpe_dram_mw,
 							  pmp_thermal.dpe_fabric_mw,
 							  pmp_thermal.dram_budget_mw);
-				apple_pmp_ane_limiter_step(p, pkg_dt / 1000000ULL,
+				apple_pmp_ane_limiter_step(p, dt_ns / 1000000ULL,
 							   pmp_thermal.dpe_ane_mw ?: ane_est_mw,
 							   pmp_thermal.dram_throttled);
 				apple_pmp_fill_limits_locked(&limits);
@@ -1502,15 +1464,6 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 		    pmp_thermal.ready && pmp_thermal.enabled)
 			apple_pmp_guard(pmp_thermal.guard_level);
 
-		if (p->clpc_pi_active && !p->fault &&
-		    (p_mw + e_mw + g_mw >= 1500 || p->pkg_rail_mw >= 1500 ||
-		     ane_act || low_power || pmu_eff < APPLE_PMP_EFFORT_ONE ||
-		     pmp_thermal.btm_pi_eff_ppm > 0 ||
-		     (!p->on_ac && p->batt_limit_mw < 30000) ||
-		     p->allowed_mw < 60000 || p->allowed_100ms_mw < 60000 ||
-		     p->pkg_effort < APPLE_PMP_EFFORT_ONE))
-			next_ms = APPLE_PMP_FAST_SAMPLE_MS;
-		pmp_thermal.fast_interval_ms = next_ms;
 		apple_pmp_fill_sched_telem_locked(&sched_telem, low_power);
 	}
 	mutex_unlock(&pmp_thermal.lock);
@@ -1518,7 +1471,16 @@ static void apple_pmp_fast_power_work(struct work_struct *work)
 	trace_apple_pmp_sched_telem_tp(&sched_telem);
 	if (stepped_pkg)
 		apple_clpc_set_thermal_limits(links->clpc, &limits);
-	apple_pmp_fast_power_rearm(next_ms);
+}
+
+static void apple_pmp_fast_power_start(void)
+{
+	apple_clpc_set_power_sampler(pmp_thermal.links.clpc, apple_pmp_fast_power_sample);
+}
+
+static void apple_pmp_fast_power_stop(void)
+{
+	apple_clpc_set_power_sampler(NULL, NULL);
 }
 
 static umode_t apple_pmp_power_visible(const void *data,
@@ -2279,7 +2241,6 @@ static void apple_pmp_thermal_cleanup(void)
 	}
 	pmp_thermal.hw_energy_active = false;
 	pmp_thermal.hw_snap_valid = false;
-	pmp_thermal.hw_pkg_snap_valid = false;
 	pmp_thermal.gpu_fast_seen = false;
 	apple_clpc_set_thermal_limits(pmp_thermal.links.clpc,
 				      &(struct apple_clpc_thermal_limits) {
@@ -2801,9 +2762,6 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&pmp_thermal.setup_work, apple_pmp_thermal_setup_work);
 	INIT_DELAYED_WORK(&pmp_thermal.power_work, apple_pmp_power_work);
 	INIT_WORK(&pmp_thermal.board_work, apple_pmp_board_work);
-	INIT_WORK(&pmp_thermal.fast_power_work, apple_pmp_fast_power_work);
-	hrtimer_setup(&pmp_thermal.fast_power_timer, apple_pmp_fast_power_timer,
-		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	pmp_thermal.gpu_cal_q10 = 1024;
 	pmp_thermal.soc_nrg_cal_q10 = 1024;
 	pmp_thermal.batt_on_ac = true;
@@ -2877,7 +2835,6 @@ static void apple_pmp_thermal_complete(struct device *dev)
 		if (pmp_thermal.batt_ns)
 			pmp_thermal.batt_ns = now;
 		pmp_thermal.hw_snap_valid = false;
-		pmp_thermal.hw_pkg_snap_valid = false;
 		pmp_thermal.soc_nrg_valid = false;
 		p->fast_ns = 0;
 		p->lp_ns = 0;

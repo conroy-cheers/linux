@@ -78,6 +78,7 @@ unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 /* Thermal governor interface; @np is the CLPC's node. May sleep. */
 int apple_clpc_set_thermal_limits(const struct device_node *np,
 				  const struct apple_clpc_thermal_limits *limits);
+void apple_clpc_set_power_sampler(const struct device_node *np, void (*sample)(void));
 int apple_clpc_get_rail_info(const struct device_node *np,
 			     struct apple_clpc_rail_info *info);
 bool apple_clpc_is_low_power(const struct device_node *np);
@@ -141,6 +142,11 @@ apple_clpc_set_thermal_limits(const struct device_node *np,
 			      const struct apple_clpc_thermal_limits *limits)
 {
 	return -ENODEV;
+}
+
+static inline void apple_clpc_set_power_sampler(const struct device_node *np,
+						void (*sample)(void))
+{
 }
 
 static inline int apple_clpc_get_rail_info(const struct device_node *np,
