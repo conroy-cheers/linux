@@ -1281,10 +1281,66 @@ static void apple_clpc_fabric_state_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_fabric_state(0, 3, 3, 3), 3u);
 }
 
+static void apple_clpc_needs_timer_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
+	struct apple_clpc_wake_test wake;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	spin_lock_init(&gpu->lock);
+	INIT_DELAYED_WORK_ONSTACK(&wake.work, apple_clpc_wake_complete);
+	init_completion(&wake.done);
+	clpc->hw = &apple_clpc_hw_t8132;
+	clpc->nr_clusters = 2;
+	clpc->gpu = gpu;
+
+	KUNIT_EXPECT_FALSE(test, apple_clpc_needs_timer(clpc, 0, false));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_needs_timer(clpc, 0, true));
+	/* Busy at the lowest frequency does not count, above it does. */
+	clpc->clusters[1].busy = 100;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_needs_timer(clpc, 0, false));
+	clpc->clusters[1].elevated = true;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_needs_timer(clpc, 0, false));
+	clpc->clusters[1].elevated = false;
+	/* A CPU vote only a sample can drop. */
+	clpc->slot_state[1][APPLE_CLPC_DCS] = 1;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_needs_timer(clpc, 1, false));
+	clpc->slot_state[1][APPLE_CLPC_DCS] = 0;
+
+	/* A GPU vote needs the timer unless the GPU driver ends it. */
+	clpc->slot_state[3][APPLE_CLPC_DCS] = 2;
+	gpu->active = true;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_needs_timer(clpc, 2, false));
+	gpu->wake = &wake.work;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_needs_timer(clpc, 2, false));
+	KUNIT_EXPECT_TRUE(test, gpu->held);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
+	apple_clpc_gpu_set_active(gpu, false);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	/* Work that ended before the hold was taken gets no such call. */
+	KUNIT_EXPECT_TRUE(test, apple_clpc_needs_timer(clpc, 2, false));
+	KUNIT_EXPECT_FALSE(test, gpu->held);
+
+	/* A new busy share may change the vote. */
+	gpu->active = true;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_needs_timer(clpc, 2, false));
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_busy(gpu, 900);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+
+	gpu->wake = NULL;
+	cancel_delayed_work_sync(&wake.work);
+	destroy_delayed_work_on_stack(&wake.work);
+}
+
 static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_stall_weight_test),
 	KUNIT_CASE(apple_clpc_stall_idle_test),
 	KUNIT_CASE(apple_clpc_fabric_state_test),
+	KUNIT_CASE(apple_clpc_needs_timer_test),
 	KUNIT_CASE(apple_clpc_uncore_cluster_test),
 	KUNIT_CASE(apple_clpc_cpu_busy_floor_test),
 	KUNIT_CASE(apple_clpc_cpg_keepalive_transitions_test),
